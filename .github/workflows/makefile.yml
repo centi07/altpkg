@@ -25,3 +25,22 @@ jobs:
       with:
         name: altpkg-artifact
         path: altpkg
+
+  smoke:
+
+    needs: build
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [ "debian:stable", "debian:oldstable", "ubuntu:latest", "archlinux:latest" ]
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Build
+      run: make LDFLAGS=-static
+
+    - name: Test with the real package manager
+      run: docker run --rm -e ALTPKG_SMOKE=1 -v "$PWD:/src:ro" ${{ matrix.image }} sh /src/tests/smoke.sh /src/altpkg

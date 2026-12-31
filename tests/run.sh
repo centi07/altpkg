@@ -17,11 +17,21 @@ name=${0##*/}
 case "$name $*" in
     "portageq get_repos /") echo "${REPOS:-gentoo guru}"; exit 0 ;;
     "eselect modules has repository") exit "${NO_MODULE:-0}" ;;
+    "pacman -Qdtq") printf "$ORPHANS"; exit 0 ;;
+    "pacman -Q aur") exit 0 ;;
+    "pacman -Q "?*) exit 1 ;;
+    "dpkg -S /bin/ls") [ -n "$MERGED" ] && exit 1 ;;
+    "apt-cache search "*nope*) exit 0 ;;
     "eix --print EIX_CACHEFILE") echo "${EIX_DB:-/dev/null}"; exit 0 ;;
 esac
 line=$name
 for arg in "$@"; do line="$line [$arg]"; done
-echo "$ROOT$line" >> "$log"
+# altpkg probes some queries with stderr on /dev/null; log only the visible run
+[ /dev/stderr -ef /dev/null ] || echo "$ROOT$line" >> "$log"
+case $name in
+    apt) echo "Listing..."; [ -n "$NOTHING" ] || echo "a/stable" ;;
+    apt-cache) echo "a - b" ;;
+esac
 [ "$name" = "$FAIL" ] && exit "${FAIL_CODE:-1}"
 exit 0
 STUB
@@ -30,7 +40,7 @@ cat > "$work/bin/sudo" <<'STUB'
 ROOT="root:" exec "$@"
 STUB
 chmod +x "$work/stub" "$work/bin/sudo"
-for tool in emerge eix eix-update equery eselect portageq apt apt-cache pacman; do
+for tool in emerge eix eix-update equery eselect portageq apt apt-cache dpkg pacman pactree; do
     cp "$work/stub" "$work/bin/$tool"
 done
 
@@ -160,25 +170,74 @@ if [ -n "$R" ]; then
     restore
 fi
 
-# Debian and Arch
+# Debian
 export ALTPKG_DISTRO=debian
-expect 0 "${R}apt [install] [-y] [a] [b]" install a b
-expect 0 "${R}apt [purge] [-y] [a]" purge a
-expect 1 "" purge
+expect 0 "${R}apt [install] [a] [b]" install a b
+expect 0 "${R}apt [install] [-y] [--mark-auto] [a]" install -y1 a
+expect 0 "apt [install] [--simulate] [a]" install -p a
+expect 0 "${R}apt [install] [a] [--no-install-recommends]" install a -- --no-install-recommends
+expect 0 "${R}apt [remove] [a]" remove a
+expect 0 "${R}apt [purge] [--autoremove] [a]" purge a
+expect 0 "${R}apt [autoremove] [--purge]" purge
 expect 0 "${R}apt [update]" update
-expect 0 "${R}apt [upgrade] [-y]" upgrade
+expect 0 "${R}apt [upgrade] [-y]" upgrade -y
 expect 0 "apt-cache [search] [a]" search a
-expect 1 "" info a
-says "only supported on Gentoo"
+expect 0 "apt-cache [search] [a]" search -d a
+expect 0 'apt-cache [search] [--names-only] [^g\+\+$]' search -e g++
+expect 0 "apt [list] [--installed] [*a*]" search -i a
+expect 0 "apt [list] [--installed] [a]" search -ie a
+expect 1 "" search -id a
+expect 1 "" search nope
+says "No matches found"
+NOTHING=1 expect 1 "" search -i a
+expect 0 "apt [show] [a]" info a
+expect 0 "apt [list] [--installed]" list
+expect 0 "dpkg [-L] [a]" files a
+expect 0 "dpkg [-S] [/bin/ls]" owner /bin/ls
+MERGED=1 expect 0 "dpkg [-S] [/usr/bin/ls]" owner /bin/ls
+expect 0 "apt-cache [rdepends] [--installed] [a]" depends a
 expect 1 "" overlay list
+says "only supported on Gentoo"
 expect 1 "" install -b a
+says "only supported on Gentoo"
+FAIL=apt FAIL_CODE=100 expect 100 "${R}apt [install] [a]" install a
 
+# Arch
 export ALTPKG_DISTRO=arch
 expect 0 "${R}pacman [-S] [a]" install a
+expect 0 "${R}pacman [-S] [--noconfirm] [--asdeps] [a]" install -y1 a
+expect 0 "pacman [-S] [--print] [--print-format] [%n %v] [a]" install -p a
+expect 0 "${R}pacman [-R] [a]" remove a
 expect 0 "${R}pacman [-Rns] [a]" purge a
+expect 0 "pacman [-Rs] [--print] [--print-format] [%n %v] [a]" purge -p a
+ORPHANS='x\ny\n' expect 0 "${R}pacman [-Rns] [x] [y]" purge
+ORPHANS= expect 0 "" purge
+says "No orphaned packages"
+expect 0 "${R}pacman [-Sy]" update
+says "altpkg upgrade"
+expect 0 "${R}pacman [-Syu]" upgrade
+expect 0 "pacman [-Su] [--print] [--print-format] [%n %v]" upgrade -p
 expect 0 "pacman [-Ss] [a]" search a
+expect 0 'pacman [-Ss] [^g\+\+$]' search -e g++
+expect 0 "pacman [-Qs] [a]" search -i a
+expect 0 "pacman [-Si] [a]" info a
+expect 0 "pacman [-Qi] [aur]" info aur
+expect 0 "pacman [-Q]" list
+expect 0 "pacman [-Ql] [a]" files a
+expect 0 "pacman [-Qo] [/bin/ls]" owner /bin/ls
+expect 0 "pactree [--reverse] [--depth] [1] [a]" depends a
+without pactree
+expect 1 "" depends a
+says "altpkg install pacman-contrib"
+restore
 cp "$work/stub" "$work/bin/yay"
-expect 0 "yay [-Syu]" upgrade
+if [ -n "$R" ]; then
+    expect 0 "yay [-S] [a]" install a
+    expect 0 "yay [-Syu]" upgrade
+    expect 0 "yay [-Ss] [a]" search a
+else
+    expect 0 "pacman [-S] [a]" install a
+fi
 
 export ALTPKG_DISTRO=other
 expect 1 "" update

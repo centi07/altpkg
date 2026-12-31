@@ -1,0 +1,71 @@
+#!/bin/sh
+# Runs altpkg against the real package manager. Installs and removes packages,
+# so use it only in a throwaway Debian or Arch container, as root.
+# Usage: ALTPKG_SMOKE=1 tests/smoke.sh path/to/altpkg
+
+[ "$ALTPKG_SMOKE" = 1 ] || { echo "Set ALTPKG_SMOKE=1 to change this system."; exit 1; }
+altpkg=$(realpath "$1") || exit 1
+out=$(mktemp) || exit 1
+trap 'rm -f "$out"' EXIT
+failed=0
+
+# check <exit code> <text in output, or ""> <altpkg arguments...>
+check() {
+    code=$1 text=$2
+    shift 2
+    "$altpkg" "$@" > "$out" 2>&1 < /dev/null
+    got=$?
+    if [ "$got" = "$code" ] && { [ -z "$text" ] || grep -qF -- "$text" "$out"; }; then
+        echo "ok: $*"
+    else
+        failed=$((failed + 1))
+        echo "FAIL: $* (exit code $got, expected $code and '$text')"
+        tail -n 20 "$out"
+    fi
+}
+present() { [ -x /usr/bin/jq ] || { failed=$((failed + 1)); echo "FAIL: jq is missing"; }; }
+absent() { [ -x /usr/bin/jq ] && { failed=$((failed + 1)); echo "FAIL: jq is still there"; }; }
+
+if command -v pacman > /dev/null; then
+    lib=oniguruma nopkg=1
+    check 0 "partial upgrades" update
+    check 0 "" upgrade -y
+    check 0 "" install -y pacman-contrib
+else
+    lib=libjq1 nopkg=100
+    check 0 "" update
+    check 0 "" upgrade -y
+fi
+check 0 "" upgrade -p
+check 0 "jq" install -p jq
+absent
+check 1 "" install jq    # no answer to the prompt
+absent
+check 0 "" install -y jq
+present
+check 0 "jq" search jq
+check 0 "jq" search -e jq
+check 0 "jq" search -i jq
+check 1 "" search zzznope
+check 1 "" search -i zzznope
+check 0 "jq" info jq
+check 0 "jq" list
+check 0 "/usr/bin/jq" files jq
+check 0 "jq" owner /usr/bin/jq
+check 0 "coreutils" owner /bin/ls
+check 0 "coreutils" owner /usr/bin/ls
+check 0 "jq" depends $lib
+check 0 "$lib" purge -p jq
+present
+check 0 "" purge -y jq
+absent
+check 1 "" files $lib
+check 0 "" install -y1 jq
+present
+check 0 "" purge -y      # jq is an orphan now
+absent
+check 0 "" purge -y
+check $nopkg "" install -y zzznope
+
+echo "$failed failed"
+[ "$failed" = 0 ]

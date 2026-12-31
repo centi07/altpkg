@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,6 +17,11 @@ typedef enum {
     DISTRO_ARCH,
     DISTRO_GENTOO
 } Distro;
+
+typedef enum {
+    CMD_INSTALL, CMD_REMOVE, CMD_PURGE, CMD_UPDATE, CMD_UPGRADE, CMD_SEARCH,
+    CMD_INFO, CMD_LIST, CMD_FILES, CMD_OWNER, CMD_DEPENDS
+} CommandId;
 
 // NULL-terminated argument vector for a child process
 typedef struct {
@@ -174,7 +180,9 @@ static int runRoot(Args args) {
 
     const char* prefix = commandExists("sudo") ? "sudo" : commandExists("doas") ? "doas" : NULL;
     if (!prefix) {
-        fprintf(stderr, "Error: '%s' needs root, but neither 'sudo' nor 'doas' is available.\n",
+        fprintf(stderr,
+                "Error: '%s' needs root, but neither 'sudo' nor 'doas' is available. "
+                "Run altpkg as root.\n",
                 args.items[0]);
         freeArgs(&args);
         return 1;
@@ -185,7 +193,8 @@ static int runRoot(Args args) {
     return run(full);
 }
 
-// Run a command silently and store its stdout (truncated to size). Frees args.
+// Run a command with no visible output and store its stdout (truncated to size).
+// Frees args.
 static int capture(Args args, char* buffer, size_t size) {
     int fds[2];
     size_t used = 0;
@@ -197,6 +206,8 @@ static int capture(Args args, char* buffer, size_t size) {
     fflush(NULL);
     pid_t pid = fork();
     if (pid == 0) {
+        int null = open("/dev/null", O_WRONLY);
+        if (null >= 0) dup2(null, STDERR_FILENO);
         dup2(fds[1], STDOUT_FILENO);
         close(fds[0]);
         close(fds[1]);
@@ -298,10 +309,10 @@ static char longOptionLetter(const char* name) {
     return '\0';
 }
 
-// Parse arguments of a command. 'allowed' lists the accepted option letters.
-// Returns 0 on success.
-static int parseOptions(Options* opts, const char* cmd, const char* allowed, int allowExtra,
-                        char** argv) {
+// Parse arguments of a command. 'allowed' lists the accepted option letters,
+// 'gentoo' the ones that would be accepted on Gentoo. Returns 0 on success.
+static int parseOptions(Options* opts, const char* cmd, const char* allowed, const char* gentoo,
+                        int allowExtra, char** argv) {
     for (; *argv; argv++) {
         const char* arg = *argv;
         if (strcmp(arg, "--") == 0 && allowExtra) {
@@ -326,7 +337,12 @@ static int parseOptions(Options* opts, const char* cmd, const char* allowed, int
         int valid = *letters != '\0';
         for (const char* p = letters; *p && valid; p++) {
             valid = strchr(allowed, *p) != NULL;
-            if (valid) applyOption(opts, *p);
+            if (valid) {
+                applyOption(opts, *p);
+            } else if (strchr(gentoo, *p)) {
+                fprintf(stderr, "Error: Option '%s' for '%s' is only supported on Gentoo.\n", arg, cmd);
+                return 1;
+            }
         }
         if (!valid) {
             fprintf(stderr, "Error: Unknown option '%s' for '%s'. Use 'help' for usage information.\n",
@@ -544,7 +560,8 @@ static int gentooOverlay(char** argv) {
     }
 
     Options opts = {0};
-    int result = parseOptions(&opts, "overlay", ACTIONS[index].allowed, 0, argv[0] ? argv + 1 : argv);
+    int result = parseOptions(&opts, "overlay", ACTIONS[index].allowed, "", 0,
+                              argv[0] ? argv + 1 : argv);
     if (result == 0 && (opts.names.count < ACTIONS[index].min || opts.names.count > ACTIONS[index].max)) {
         fprintf(stderr, "Usage: altpkg overlay %s\n", ACTIONS[index].usage);
         result = 1;
@@ -591,21 +608,222 @@ done:
 
 /* ---------- Debian and Arch ---------- */
 
-static int runApt(const char* action, const char* flag, const Options* opts) {
-    Args args = ARGS("apt", action);
-    if (flag) addArg(&args, flag);
-    addAll(&args, &opts->names);
-    addAll(&args, &opts->extra);
-    return runRoot(args);
+// Put text between prefix and suffix, escaping regex characters if asked to.
+// The caller frees the result.
+static char* wrapPattern(const char* prefix, const char* text, const char* suffix, int escape) {
+    char* result = malloc(strlen(prefix) + 2 * strlen(text) + strlen(suffix) + 1);
+    if (!result) {
+        fprintf(stderr, "Error: Out of memory.\n");
+        exit(1);
+    }
+    strcpy(result, prefix);
+    char* out = result + strlen(prefix);
+    for (; *text; text++) {
+        if (escape && strchr("\\.[]*^$+?(){}|", *text)) *out++ = '\\';
+        *out++ = *text;
+    }
+    strcpy(out, suffix);
+    return result;
 }
 
-// yay calls sudo on its own and must not run as root
-static int runPacman(const char* flags, const Options* opts) {
-    int yay = commandExists("yay");
-    Args args = ARGS(yay ? "yay" : "pacman", flags);
+static int runNames(Args args, const Options* opts) {
+    addAll(&args, &opts->names);
+    return run(args);
+}
+
+/* ---------- Debian ---------- */
+
+// Simulation works without root
+static int runApt(Args args, const Options* opts) {
+    if (opts->pretend) addArg(&args, "--simulate");
+    if (opts->yes) addArg(&args, "-y");
+    if (opts->oneshot) addArg(&args, "--mark-auto");
     addAll(&args, &opts->names);
     addAll(&args, &opts->extra);
-    return yay || strcmp(flags, "-Ss") == 0 ? run(args) : runRoot(args);
+    return opts->pretend ? run(args) : runRoot(args);
+}
+
+static int debianPurge(const Options* opts) {
+    if (opts->names.count == 0) return runApt(ARGS("apt", "autoremove", "--purge"), opts);
+    return runApt(ARGS("apt", "purge", "--autoremove"), opts);
+}
+
+static int debianSearch(const Options* opts) {
+    const char* text = opts->names.items[0];
+    if (opts->installed && opts->description) {
+        fprintf(stderr, "Error: Options -i and -d cannot be combined on Debian.\n");
+        return 1;
+    }
+
+    Args args, probe = {0};
+    char* pattern;
+    if (opts->installed) {
+        pattern = opts->exact ? wrapPattern("", text, "", 0) : wrapPattern("*", text, "*", 0);
+        args = ARGS("apt", "list", "--installed", pattern);
+    } else if (opts->exact) {
+        pattern = wrapPattern("^", text, "$", 1);
+        args = ARGS("apt-cache", "search", "--names-only", pattern);
+    } else {
+        pattern = wrapPattern("", text, "", 0);
+        args = ARGS("apt-cache", "search", pattern);
+    }
+
+    // apt exits with 0 and says nothing if there are no matches. Every match has
+    // a " - " or "/" in it, unlike the "Listing..." header of apt list.
+    char output[4096];
+    addAll(&probe, &args);
+    int result = capture(probe, output, sizeof(output));
+    if (result == 0 && !strstr(output, opts->installed ? "/" : " - ")) {
+        printf("No matches found\n");
+        freeArgs(&args);
+        result = 1;
+    } else {
+        result = run(args);
+    }
+    free(pattern);
+    return result;
+}
+
+// With merged /usr the same file may be recorded as /bin/x or /usr/bin/x
+static int debianOwner(const char* file) {
+    char* other = NULL;
+    if (strncmp(file, "/usr/", 5) == 0) {
+        other = wrapPattern("", file + 4, "", 0);
+    } else if (strncmp(file, "/bin/", 5) == 0 || strncmp(file, "/sbin/", 6) == 0 ||
+               strncmp(file, "/lib", 4) == 0) {
+        other = wrapPattern("/usr", file, "", 0);
+    }
+
+    char ignored[16];
+    if (other && capture(ARGS("dpkg", "-S", file), ignored, sizeof(ignored)) != 0 &&
+        capture(ARGS("dpkg", "-S", other), ignored, sizeof(ignored)) == 0) {
+        file = other;
+    }
+    int result = run(ARGS("dpkg", "-S", file));
+    free(other);
+    return result;
+}
+
+static int runDebian(CommandId id, const Options* opts) {
+    int result = 0;
+    switch (id) {
+        case CMD_INSTALL: return report("Install", runApt(ARGS("apt", "install"), opts));
+        case CMD_REMOVE:  return report("Remove", runApt(ARGS("apt", "remove"), opts));
+        case CMD_PURGE:   return report("Purge", debianPurge(opts));
+        case CMD_UPDATE:  return report("Update", runRoot(ARGS("apt", "update")));
+        case CMD_UPGRADE: return report("Upgrade", runApt(ARGS("apt", "upgrade"), opts));
+        case CMD_SEARCH:  return debianSearch(opts);
+        case CMD_INFO:    return runNames(ARGS("apt", "show"), opts);
+        case CMD_LIST:    return run(ARGS("apt", "list", "--installed"));
+        case CMD_FILES:   return runNames(ARGS("dpkg", "-L"), opts);
+        case CMD_DEPENDS: return runNames(ARGS("apt-cache", "rdepends", "--installed"), opts);
+        case CMD_OWNER:
+            for (size_t i = 0; i < opts->names.count; i++) {
+                int code = debianOwner(opts->names.items[i]);
+                if (code != 0) result = code;
+            }
+            return result;
+    }
+    return 1;
+}
+
+/* ---------- Arch ---------- */
+
+// yay calls sudo on its own and must not run as root
+static int useYay(void) {
+    return geteuid() != 0 && commandExists("yay");
+}
+
+// Printing the transaction works without root, but only for repository packages
+static int runPacman(const char* flags, const Options* opts, const Args* names) {
+    int yay = !opts->pretend && useYay();
+    Args args = ARGS(yay ? "yay" : "pacman", flags);
+    if (opts->pretend) {
+        addArg(&args, "--print");
+        addArg(&args, "--print-format");
+        addArg(&args, "%n %v");
+    }
+    if (opts->yes) addArg(&args, "--noconfirm");
+    if (opts->oneshot) addArg(&args, "--asdeps");
+    addAll(&args, names);
+    addAll(&args, &opts->extra);
+    return yay || opts->pretend ? run(args) : runRoot(args);
+}
+
+// Without names this removes all packages nothing depends on
+static int archPurge(const Options* opts) {
+    // pacman refuses to combine --nosave (-n) with --print
+    const char* flags = opts->pretend ? "-Rs" : "-Rns";
+    if (opts->names.count > 0) return runPacman(flags, opts, &opts->names);
+
+    static char orphans[65536];
+    capture(ARGS("pacman", "-Qdtq"), orphans, sizeof(orphans));
+    Args names = {0};
+    for (char* name = strtok(orphans, "\n"); name; name = strtok(NULL, "\n")) addArg(&names, name);
+    int result = 0;
+    if (names.count == 0) {
+        printf("No orphaned packages to remove.\n");
+    } else {
+        result = runPacman(flags, opts, &names);
+    }
+    freeArgs(&names);
+    return result;
+}
+
+static int archUpdate(void) {
+    int result = report("Update", runRoot(ARGS("pacman", "-Sy")));
+    if (result == 0) {
+        printf("Note: Arch does not support partial upgrades. "
+               "Run 'altpkg upgrade' before installing packages.\n");
+    }
+    return result;
+}
+
+// Descriptions are always searched, pacman has no option to skip them
+static int archSearch(const Options* opts) {
+    const char* text = opts->names.items[0];
+    char* pattern = opts->exact ? wrapPattern("^", text, "$", 1) : wrapPattern("", text, "", 0);
+    int result = opts->installed ? run(ARGS("pacman", "-Qs", pattern))
+                                 : run(ARGS(useYay() ? "yay" : "pacman", "-Ss", pattern));
+    free(pattern);
+    return result;
+}
+
+// Installed packages first: that also covers the ones built from the AUR
+static int archInfo(const char* package) {
+    char ignored[16];
+    if (capture(ARGS("pacman", "-Q", package), ignored, sizeof(ignored)) == 0) {
+        return run(ARGS("pacman", "-Qi", package));
+    }
+    return run(ARGS(useYay() ? "yay" : "pacman", "-Si", package));
+}
+
+static int archDepends(const Args* names) {
+    if (requireTool("pactree", "pacman-contrib") != 0) return 1;
+    int result = 0;
+    for (size_t i = 0; i < names->count; i++) {
+        int code = run(ARGS("pactree", "--reverse", "--depth", "1", names->items[i]));
+        if (code != 0) result = code;
+    }
+    return result;
+}
+
+static int runArch(CommandId id, const Options* opts) {
+    switch (id) {
+        case CMD_INSTALL: return report("Install", runPacman("-S", opts, &opts->names));
+        case CMD_REMOVE:  return report("Remove", runPacman("-R", opts, &opts->names));
+        case CMD_PURGE:   return report("Purge", archPurge(opts));
+        case CMD_UPDATE:  return archUpdate();
+        case CMD_UPGRADE:
+            return report("Upgrade", runPacman(opts->pretend ? "-Su" : "-Syu", opts, &opts->names));
+        case CMD_SEARCH:  return archSearch(opts);
+        case CMD_INFO:    return archInfo(opts->names.items[0]);
+        case CMD_LIST:    return run(ARGS("pacman", "-Q"));
+        case CMD_FILES:   return runNames(ARGS("pacman", "-Ql"), opts);
+        case CMD_OWNER:   return runNames(ARGS("pacman", "-Qo"), opts);
+        case CMD_DEPENDS: return archDepends(&opts->names);
+    }
+    return 1;
 }
 
 /* ---------- commands ---------- */
@@ -619,18 +837,31 @@ static void printHelp(void) {
         "Commands:\n"
         "  install <package>...   Install packages\n"
         "  remove <package>...    Remove packages\n"
-        "  purge <package>...     Remove packages and what they leave behind\n"
+        "  purge [package...]     Remove packages, their config and unneeded dependencies;\n"
+        "                         without a package only the unneeded dependencies\n"
         "  update                 Sync package repositories\n"
         "  upgrade                Update all installed packages\n"
         "  search <pattern>       Search for a package\n"
-        "  help                   Display this help information\n"
-        "\n"
-        "Gentoo only:\n"
-        "  info <package>         Show versions, USE flags and homepage\n"
+        "  info <package>         Show details of a package\n"
         "  list                   List installed packages\n"
         "  files <package>...     List files installed by a package\n"
         "  owner <file>...        Find the package that owns a file\n"
-        "  depends <package>...   List packages that depend on a package\n"
+        "  depends <package>...   List installed packages that depend on a package\n"
+        "  help                   Display this help information\n"
+        "\n"
+        "Options:\n"
+        "  -p, --pretend          Only show what would be done (install, remove, purge, upgrade)\n"
+        "  -y, --yes              Do not ask for confirmation (install, remove, purge, upgrade)\n"
+        "  -1, --oneshot          Install as a dependency, not as an explicit choice (install)\n"
+        "  -i, --installed        Only installed packages (search)\n"
+        "  -d, --description      Search descriptions too, always on for Debian and Arch (search)\n"
+        "  -e, --exact            Match the exact name (search)\n"
+        "  --                     Pass everything after it to the package manager\n"
+        "\n"
+        "Gentoo only:\n"
+        "  -b, --bin              Use binary packages when available (install, upgrade)\n"
+        "  -B, --bin-only         Use only binary packages (install, upgrade)\n"
+        "  -s, --source           Always build from source (install, upgrade)\n"
         "  overlay list [-a]      List enabled (-a: all available) overlays\n"
         "  overlay enable <name>...\n"
         "                         Enable and sync overlays from the official list\n"
@@ -640,54 +871,36 @@ static void printHelp(void) {
         "                         Disable overlays, keep their files\n"
         "  overlay remove [-f] <name>...\n"
         "                         Remove overlays and their files\n"
+        "                         (-f, --force: also if not on the official list)\n"
         "  overlay sync [name...] Sync the given overlays, or everything\n"
         "\n"
-        "Gentoo options:\n"
-        "  -b, --bin              Use binary packages when available (install, upgrade)\n"
-        "  -B, --bin-only         Use only binary packages (install, upgrade)\n"
-        "  -s, --source           Always build from source (install, upgrade)\n"
-        "  -1, --oneshot          Do not add to the world file (install)\n"
-        "  -p, --pretend          Only show what would be done (install, remove, purge, upgrade)\n"
-        "  -y, --yes              Do not ask for confirmation (install, remove, purge, upgrade)\n"
-        "  -i, --installed        Only installed packages (search)\n"
-        "  -d, --description      Search descriptions too (search)\n"
-        "  -e, --exact            Match the exact name (search)\n"
-        "  -f, --force            Allow dropping overlays not on the official list\n"
-        "  --                     Pass everything after it to the package manager\n"
-        "\n"
-        "On Gentoo 'remove' keeps packages that others still need. 'purge' also removes\n"
-        "all orphaned dependencies; without a package it does only that. Modified files\n"
+        "On Gentoo 'remove' keeps packages that others still need, and modified files\n"
         "in /etc are protected by Portage and stay in place.\n");
 }
-
-typedef enum {
-    CMD_INSTALL, CMD_REMOVE, CMD_PURGE, CMD_UPDATE, CMD_UPGRADE, CMD_SEARCH,
-    CMD_INFO, CMD_LIST, CMD_FILES, CMD_OWNER, CMD_DEPENDS
-} CommandId;
 
 typedef struct {
     const char* name;
     CommandId id;
-    const char* options;  // option letters accepted on Gentoo
     size_t min, max;      // number of positional arguments
     int allowExtra;       // accepts "-- ..."
-    int gentooOnly;
+    const char* gentoo;   // option letters accepted on Gentoo
+    const char* others;   // ... and on Debian and Arch
 } Command;
 
 #define ANY ((size_t)-1)
 
 static const Command COMMANDS[] = {
-    {"install", CMD_INSTALL, "bBs1py", 1, ANY, 1, 0},
-    {"remove", CMD_REMOVE, "py", 1, ANY, 1, 0},
-    {"purge", CMD_PURGE, "py", 0, ANY, 1, 0},
-    {"update", CMD_UPDATE, "", 0, 0, 0, 0},
-    {"upgrade", CMD_UPGRADE, "bBspy", 0, 0, 1, 0},
-    {"search", CMD_SEARCH, "ide", 1, 1, 0, 0},
-    {"info", CMD_INFO, "", 1, 1, 0, 1},
-    {"list", CMD_LIST, "", 0, 0, 0, 1},
-    {"files", CMD_FILES, "", 1, ANY, 0, 1},
-    {"owner", CMD_OWNER, "", 1, ANY, 0, 1},
-    {"depends", CMD_DEPENDS, "", 1, ANY, 0, 1},
+    {"install", CMD_INSTALL, 1, ANY, 1, "bBs1py", "1py"},
+    {"remove", CMD_REMOVE, 1, ANY, 1, "py", "py"},
+    {"purge", CMD_PURGE, 0, ANY, 1, "py", "py"},
+    {"update", CMD_UPDATE, 0, 0, 0, "", ""},
+    {"upgrade", CMD_UPGRADE, 0, 0, 1, "bBspy", "py"},
+    {"search", CMD_SEARCH, 1, 1, 0, "ide", "ide"},
+    {"info", CMD_INFO, 1, 1, 0, "", ""},
+    {"list", CMD_LIST, 0, 0, 0, "", ""},
+    {"files", CMD_FILES, 1, ANY, 0, "", ""},
+    {"owner", CMD_OWNER, 1, ANY, 0, "", ""},
+    {"depends", CMD_DEPENDS, 1, ANY, 0, "", ""},
 };
 
 static int runGentoo(CommandId id, const Options* opts) {
@@ -707,46 +920,12 @@ static int runGentoo(CommandId id, const Options* opts) {
     return 1;
 }
 
-static int runDebian(CommandId id, const Options* opts) {
-    switch (id) {
-        case CMD_INSTALL: return report("Install", runApt("install", "-y", opts));
-        case CMD_REMOVE:  return report("Remove", runApt("remove", "-y", opts));
-        case CMD_PURGE:   return report("Purge", runApt("purge", "-y", opts));
-        case CMD_UPDATE:  return report("Update", runApt("update", NULL, opts));
-        case CMD_UPGRADE: return report("Upgrade", runApt("upgrade", "-y", opts));
-        case CMD_SEARCH:  return run(ARGS("apt-cache", "search", opts->names.items[0]));
-        default:          return 1;
-    }
-}
-
-static int runArch(CommandId id, const Options* opts) {
-    switch (id) {
-        case CMD_INSTALL: return report("Install", runPacman("-S", opts));
-        case CMD_REMOVE:  return report("Remove", runPacman("-R", opts));
-        case CMD_PURGE:   return report("Purge", runPacman("-Rns", opts));
-        case CMD_UPDATE:  return report("Update", runPacman("-Sy", opts));
-        case CMD_UPGRADE: return report("Upgrade", runPacman("-Syu", opts));
-        case CMD_SEARCH:  return runPacman("-Ss", opts);
-        default:          return 1;
-    }
-}
-
-static int gentooOnlyError(const char* cmd) {
-    fprintf(stderr, "Error: '%s' is only supported on Gentoo.\n", cmd);
-    return 1;
-}
-
 static int runCommand(const Command* command, Distro distro, char** argv) {
-    int gentoo = distro == DISTRO_GENTOO;
-    if (command->gentooOnly && !gentoo) return gentooOnlyError(command->name);
-
-    // Only Gentoo can purge without a package (plain depclean)
-    size_t min = command->id == CMD_PURGE && !gentoo ? 1 : command->min;
-
     Options opts = {0};
-    int result = parseOptions(&opts, command->name, gentoo ? command->options : "",
-                              command->allowExtra, argv);
-    if (result == 0 && opts.names.count < min) {
+    int result = parseOptions(&opts, command->name,
+                              distro == DISTRO_GENTOO ? command->gentoo : command->others,
+                              command->gentoo, command->allowExtra, argv);
+    if (result == 0 && opts.names.count < command->min) {
         fprintf(stderr, "Error: Missing argument for '%s' command.\n", command->name);
         result = 1;
     } else if (result == 0 && opts.names.count > command->max) {
@@ -755,9 +934,12 @@ static int runCommand(const Command* command, Distro distro, char** argv) {
         result = 1;
     }
     if (result == 0) {
-        result = gentoo                      ? runGentoo(command->id, &opts)
-                 : distro == DISTRO_DEBIAN ? runDebian(command->id, &opts)
-                                             : runArch(command->id, &opts);
+        switch (distro) {
+            case DISTRO_GENTOO:  result = runGentoo(command->id, &opts); break;
+            case DISTRO_DEBIAN:  result = runDebian(command->id, &opts); break;
+            case DISTRO_ARCH:    result = runArch(command->id, &opts); break;
+            case DISTRO_UNKNOWN: result = 1; break;
+        }
     }
     freeArgs(&opts.names);
     freeArgs(&opts.extra);
@@ -783,7 +965,9 @@ int main(int argc, char* argv[]) {
     }
 
     if (strcmp(cmd, "overlay") == 0) {
-        return distro == DISTRO_GENTOO ? gentooOverlay(argv + 2) : gentooOnlyError(cmd);
+        if (distro == DISTRO_GENTOO) return gentooOverlay(argv + 2);
+        fprintf(stderr, "Error: '%s' is only supported on Gentoo.\n", cmd);
+        return 1;
     }
     for (size_t i = 0; i < sizeof(COMMANDS) / sizeof(COMMANDS[0]); i++) {
         if (strcmp(COMMANDS[i].name, cmd) == 0) return runCommand(&COMMANDS[i], distro, argv + 2);

@@ -5,8 +5,8 @@
 One set of package manager commands for Gentoo, Debian/Ubuntu and Arch Linux.
 
 altpkg is a small C program that runs the package manager you already have.
-Gentoo gets the most attention: binary packages, eix search, package queries
-and overlays all work through the same command.
+Installing, removing, searching and package queries work the same everywhere.
+Gentoo also gets binary package options and overlay management.
 
 ```sh
 altpkg install -b www-client/firefox   # use a binary package if there is one
@@ -40,8 +40,9 @@ altpkg calls `sudo` or `doas` itself when a command needs root.
 | Gentoo | `app-portage/gentoolkit` | `files`, `owner`, `depends` |
 | Gentoo | `app-eselect/eselect-repository` | `overlay` |
 | Arch | `yay` | AUR support; used instead of pacman when installed |
+| Arch | `pacman-contrib` | `depends` |
 
-On Gentoo you can get all three at once:
+On Gentoo you can get everything at once:
 
 ```sh
 altpkg install app-portage/eix app-portage/gentoolkit app-eselect/eselect-repository
@@ -54,15 +55,39 @@ altpkg update   # also builds the eix database
 |---|---|---|---|
 | `install <package>...` | `emerge` | `apt install` | `pacman -S` |
 | `remove <package>...` | `emerge --depclean` | `apt remove` | `pacman -R` |
-| `purge <package>...` | `emerge --depclean`, then orphans | `apt purge` | `pacman -Rns` |
+| `purge <package>...` | `emerge --depclean`, then orphans | `apt purge --autoremove` | `pacman -Rns` |
+| `purge` (orphans only) | `emerge --depclean` | `apt autoremove --purge` | `pacman -Rns` on `-Qdt` |
 | `update` | `emerge --sync`, `eix-update` | `apt update` | `pacman -Sy` |
 | `upgrade` | `emerge -uDN @world` | `apt upgrade` | `pacman -Syu` |
 | `search <pattern>` | `eix` | `apt-cache search` | `pacman -Ss` |
+| `info <package>` | `eix -ve` | `apt show` | `pacman -Qi` or `-Si` |
+| `list` | `eix -Ic` | `apt list --installed` | `pacman -Q` |
+| `files <package>...` | `equery files` | `dpkg -L` | `pacman -Ql` |
+| `owner <file>...` | `equery belongs` | `dpkg -S` | `pacman -Qo` |
+| `depends <package>...` | `equery depends` | `apt-cache rdepends` | `pactree -r` |
 
+`depends` lists installed packages that depend on the given one.
 `altpkg help` lists every command and option.
 
-On Gentoo and Arch you are asked to confirm changes. On Debian and Ubuntu,
-altpkg passes `-y` to apt, so **changes start without a prompt**.
+| Option | Works with | Effect |
+|---|---|---|
+| `-p`, `--pretend` | `install`, `remove`, `purge`, `upgrade` | Only show what would happen, no root needed |
+| `-y`, `--yes` | `install`, `remove`, `purge`, `upgrade` | Do not ask for confirmation |
+| `-1`, `--oneshot` | `install` | Install as a dependency, so `purge` can clean it up later |
+| `-i`, `--installed` | `search` | Only installed packages |
+| `-d`, `--description` | `search` | Search descriptions too (Debian and Arch always do) |
+| `-e`, `--exact` | `search` | Only the exact name |
+
+Good to know:
+
+- Scripts need `-y`. Without it the package manager may ask, and gives up if
+  nobody can answer.
+- On Debian and Gentoo, `purge` removes **every** orphaned dependency on the
+  system, not only those of the given package. Check with `altpkg purge -p`.
+- On Debian, `search -i` looks at names only and cannot be combined with `-d`.
+- On Arch, run `altpkg upgrade` after `update` and before installing anything:
+  partial upgrades are not supported there. `-p` covers repository packages,
+  not the AUR.
 
 Everything after `--` goes straight to the package manager:
 
@@ -72,43 +97,23 @@ altpkg install app-misc/jq -- --autounmask=y
 
 ## Gentoo
 
-### Installing and upgrading
+### Binary packages
+
+These work with `install` and `upgrade`:
 
 | Option | Effect |
 |---|---|
 | `-b`, `--bin` | Use binary packages when available, build the rest |
 | `-B`, `--bin-only` | Use only binary packages |
 | `-s`, `--source` | Always build from source |
-| `-1`, `--oneshot` | Do not add to the world file (`install` only) |
-| `-p`, `--pretend` | Only show what would happen, no root needed |
-| `-y`, `--yes` | Do not ask for confirmation |
 
-Without `-b`, `-B` or `-s`, your `make.conf` decides. Binary packages come from
-the hosts in `/etc/portage/binrepos.conf`.
+Without them, your `make.conf` decides. Binary packages come from the hosts in
+`/etc/portage/binrepos.conf`.
 
 ### Removing
 
-`-p` and `-y` work here too.
-
-- `remove` keeps packages that others still need.
-- `purge` also removes **every** orphaned dependency on the system, not only
-  those of the given package. Without a package it does just that. Check first
-  with `altpkg purge -p <package>`.
-- Modified files in `/etc` are protected by Portage and stay in place.
-
-### Searching and package information
-
-| Command | Shows |
-|---|---|
-| `search <pattern>` | Packages with a matching name |
-| `search -i <pattern>` | Only installed packages |
-| `search -d <pattern>` | Matches in descriptions too |
-| `search -e <name>` | Only the exact name |
-| `info <package>` | Versions, USE flags and homepage |
-| `list` | All installed packages |
-| `files <package>...` | Files installed by a package |
-| `owner <file>...` | The package a file belongs to |
-| `depends <package>...` | Packages that depend on a package |
+`remove` keeps packages that others still need. Modified files in `/etc` are
+protected by Portage and stay in place, even after `purge`.
 
 ### Overlays
 
@@ -139,6 +144,10 @@ The distribution is read from `/etc/os-release`. Set `ALTPKG_DISTRO` to
 
 `make check` runs the tests. They use fake package managers, so nothing on your
 system changes and they work on any distribution.
+
+`tests/smoke.sh` runs altpkg against the real apt or pacman. It installs and
+removes packages, so use it only in a throwaway container. CI runs it on Debian,
+Ubuntu and Arch.
 
 ## License
 
