@@ -139,3 +139,7 @@ The distribution is read from `/etc/os-release`. Set `ALTPKG_DISTRO` to
 
 `make check` runs the tests. They use fake package managers, so nothing on your
 system changes and they work on any distribution.
+
+## License
+
+[MIT](LICENSE)
