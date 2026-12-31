@@ -14,11 +14,14 @@ jobs:
     steps:
     - uses: actions/checkout@v4
 
-    - name: Install dependencies
+    - name: Build
       run: make
 
+    - name: Test
+      run: make check
+
     - name: Upload artifact
-      uses: actions/upload-artifact@v2
+      uses: actions/upload-artifact@v4
       with:
         name: altpkg-artifact
         path: altpkg

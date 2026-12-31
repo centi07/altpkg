@@ -1,23 +1,27 @@
-CC = gcc
-CFLAGS = -Wall -Wextra -O2
-LDFLAGS =
+CC ?= gcc
+CFLAGS ?= -O2
+WARNINGS = -std=c99 -Wall -Wextra
 SRC = altpkg.c
 EXEC = altpkg
-INSTALL_DIR = /usr/bin
+PREFIX ?= /usr
+BINDIR = $(DESTDIR)$(PREFIX)/bin
 
 all: $(EXEC)
 
 $(EXEC): $(SRC)
-	$(CC) $(CFLAGS) $^ -o $@
+	$(CC) $(WARNINGS) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) $< -o $@
 
-.PHONY: install remove clean
+check: $(EXEC)
+	sh tests/run.sh ./$(EXEC)
 
 install: $(EXEC)
-	install -m 755 $< $(INSTALL_DIR)
+	install -d $(BINDIR)
+	install -m 755 $(EXEC) $(BINDIR)/$(EXEC)
 
 uninstall:
-	rm -f $(INSTALL_DIR)/$(EXEC)
+	rm -f $(BINDIR)/$(EXEC)
 
 clean:
 	rm -f $(EXEC)
 
+.PHONY: all check install uninstall clean

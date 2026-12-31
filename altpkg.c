@@ -1,6 +1,12 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include <errno.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 // Enum for supported distributions
@@ -11,306 +17,777 @@ typedef enum {
     DISTRO_GENTOO
 } Distro;
 
-// Function to check if a command exists in PATH
-int commandExists(const char* cmd) {
-    if (access(cmd, X_OK) == 0) {
-        return 1; // if absolute or relative path works
+// NULL-terminated argument vector for a child process
+typedef struct {
+    const char** items;
+    size_t count;
+    size_t capacity;
+} Args;
+
+// Where Gentoo packages should come from
+typedef enum {
+    SOURCE_DEFAULT,  // whatever make.conf says
+    SOURCE_BIN,      // prefer binary packages, build the rest
+    SOURCE_BIN_ONLY,
+    SOURCE_BUILD
+} PackageSource;
+
+// Parsed command line of a single altpkg command
+typedef struct {
+    PackageSource source;
+    int oneshot;
+    int pretend;
+    int yes;
+    int installed;
+    int description;
+    int exact;
+    int all;
+    int force;
+    Args names;  // positional arguments
+    Args extra;  // everything after "--", passed on untouched
+} Options;
+
+typedef struct {
+    char letter;
+    const char* name;
+} OptionName;
+
+static const OptionName OPTION_NAMES[] = {
+    {'b', "bin"},       {'B', "bin-only"},    {'s', "source"},
+    {'1', "oneshot"},   {'p', "pretend"},     {'y', "yes"},
+    {'i', "installed"}, {'d', "description"}, {'e', "exact"},
+    {'a', "all"},       {'f', "force"},
+};
+
+/* ---------- argument vectors ---------- */
+
+static void addArg(Args* args, const char* arg) {
+    if (args->count + 1 >= args->capacity) {
+        size_t capacity = args->capacity ? args->capacity * 2 : 16;
+        const char** items = realloc(args->items, capacity * sizeof(*items));
+        if (!items) {
+            fprintf(stderr, "Error: Out of memory.\n");
+            exit(1);
+        }
+        args->items = items;
+        args->capacity = capacity;
     }
-    char* path = getenv("PATH");
-    if (!path) return 0;
-    char* path_copy = strdup(path);
-    char* dir = strtok(path_copy, ":");
-    while (dir) {
-        char fullpath[1024];
-        snprintf(fullpath, sizeof(fullpath), "%s/%s", dir, cmd);
-        if (access(fullpath, X_OK) == 0) {
-            free(path_copy);
+    args->items[args->count++] = arg;
+    args->items[args->count] = NULL;
+}
+
+static void addAll(Args* args, const Args* other) {
+    for (size_t i = 0; i < other->count; i++) addArg(args, other->items[i]);
+}
+
+static void freeArgs(Args* args) {
+    free(args->items);
+    memset(args, 0, sizeof(*args));
+}
+
+// Build a vector from a NULL-terminated list of strings
+#define ARGS(...) makeArgs((const char*[]){__VA_ARGS__, NULL})
+
+static Args makeArgs(const char* const* list) {
+    Args args = {0};
+    while (*list) addArg(&args, *list++);
+    return args;
+}
+
+/* ---------- running programs ---------- */
+
+static int isExecutable(const char* path) {
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISREG(st.st_mode) && access(path, X_OK) == 0;
+}
+
+// Check if a command exists in PATH (or at the given path, if it has a slash)
+static int commandExists(const char* cmd) {
+    if (strchr(cmd, '/')) return isExecutable(cmd);
+    const char* dir = getenv("PATH");
+    while (dir && *dir) {
+        size_t len = strcspn(dir, ":");
+        char fullpath[4096];
+        int written = snprintf(fullpath, sizeof(fullpath), "%.*s/%s", (int)len, dir, cmd);
+        if (len > 0 && written > 0 && (size_t)written < sizeof(fullpath) && isExecutable(fullpath)) {
             return 1;
         }
-        dir = strtok(NULL, ":");
+        dir += len;
+        if (*dir == ':') dir++;
     }
-    free(path_copy);
     return 0;
 }
 
-// Function to detect the Linux distribution
-Distro detectDistro() {
-    if (commandExists("apt")) {
-        return DISTRO_DEBIAN;
-    } else if (commandExists("pacman")) {
-        return DISTRO_ARCH;
-    } else if (commandExists("emerge")) {
-        return DISTRO_GENTOO;
+static int exitCode(int status) {
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+    return 1;
+}
+
+static int waitFor(pid_t pid) {
+    int status;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return 1;
     }
+    return exitCode(status);
+}
+
+static void execArgs(const Args* args) {
+    execvp(args->items[0], (char* const*)args->items);
+    fprintf(stderr, "Error: Cannot run '%s': %s\n", args->items[0], strerror(errno));
+    _exit(127);
+}
+
+// Run a command without a shell and return its exit code. Frees args.
+static int run(Args args) {
+    struct sigaction ignore, oldInt, oldQuit;
+    memset(&ignore, 0, sizeof(ignore));
+    ignore.sa_handler = SIG_IGN;
+    sigemptyset(&ignore.sa_mask);
+
+    // Ctrl+C belongs to the child; we stay around to report its exit code
+    sigaction(SIGINT, &ignore, &oldInt);
+    sigaction(SIGQUIT, &ignore, &oldQuit);
+
+    fflush(NULL);
+    int result = 1;
+    pid_t pid = fork();
+    if (pid == 0) {
+        sigaction(SIGINT, &oldInt, NULL);
+        sigaction(SIGQUIT, &oldQuit, NULL);
+        execArgs(&args);
+    } else if (pid < 0) {
+        fprintf(stderr, "Error: fork failed: %s\n", strerror(errno));
+    } else {
+        result = waitFor(pid);
+    }
+
+    sigaction(SIGINT, &oldInt, NULL);
+    sigaction(SIGQUIT, &oldQuit, NULL);
+    freeArgs(&args);
+    return result;
+}
+
+// Run a command as root, through sudo or doas unless we already are root
+static int runRoot(Args args) {
+    if (geteuid() == 0) return run(args);
+
+    const char* prefix = commandExists("sudo") ? "sudo" : commandExists("doas") ? "doas" : NULL;
+    if (!prefix) {
+        fprintf(stderr, "Error: '%s' needs root, but neither 'sudo' nor 'doas' is available.\n",
+                args.items[0]);
+        freeArgs(&args);
+        return 1;
+    }
+    Args full = ARGS(prefix);
+    addAll(&full, &args);
+    freeArgs(&args);
+    return run(full);
+}
+
+// Run a command silently and store its stdout (truncated to size). Frees args.
+static int capture(Args args, char* buffer, size_t size) {
+    int fds[2];
+    size_t used = 0;
+    buffer[0] = '\0';
+    if (pipe(fds) != 0) {
+        freeArgs(&args);
+        return 1;
+    }
+    fflush(NULL);
+    pid_t pid = fork();
+    if (pid == 0) {
+        dup2(fds[1], STDOUT_FILENO);
+        close(fds[0]);
+        close(fds[1]);
+        execArgs(&args);
+    }
+    close(fds[1]);
+    int result = 1;
+    if (pid > 0) {
+        char chunk[512];
+        ssize_t got;
+        while ((got = read(fds[0], chunk, sizeof(chunk))) > 0 || (got < 0 && errno == EINTR)) {
+            for (ssize_t i = 0; i < got; i++) {
+                if (used + 1 < size) buffer[used++] = chunk[i];
+            }
+        }
+        buffer[used] = '\0';
+        result = waitFor(pid);
+    }
+    close(fds[0]);
+    freeArgs(&args);
+    return result;
+}
+
+// Print a message if a package manager action failed, and pass the code on
+static int report(const char* action, int result) {
+    if (result > 128) {
+        fprintf(stderr, "%s interrupted.\n", action);
+    } else if (result != 0) {
+        fprintf(stderr, "Error: %s failed (exit code %d).\n", action, result);
+    }
+    return result;
+}
+
+/* ---------- distribution detection ---------- */
+
+static Distro distroFromId(const char* id) {
+    if (strcmp(id, "gentoo") == 0) return DISTRO_GENTOO;
+    if (strcmp(id, "debian") == 0 || strcmp(id, "ubuntu") == 0) return DISTRO_DEBIAN;
+    if (strcmp(id, "arch") == 0) return DISTRO_ARCH;
     return DISTRO_UNKNOWN;
 }
 
-// Function to get the command prefix (sudo or doas)
-const char* getCommandPrefix() {
-    if (commandExists("/usr/bin/sudo") || commandExists("/bin/sudo"))
-        return "sudo";
-    else if (commandExists("/usr/bin/doas") || commandExists("/bin/doas"))
-        return "doas";
-    else
-        return "";
+static Distro detectFromOsRelease(void) {
+    FILE* file = fopen("/etc/os-release", "r");
+    if (!file) return DISTRO_UNKNOWN;
+
+    Distro byId = DISTRO_UNKNOWN, byLike = DISTRO_UNKNOWN;
+    char line[512];
+    while (fgets(line, sizeof(line), file)) {
+        int isId = strncmp(line, "ID=", 3) == 0;
+        if (!isId && strncmp(line, "ID_LIKE=", 8) != 0) continue;
+
+        Distro* target = isId ? &byId : &byLike;
+        char* word = strtok(strchr(line, '=') + 1, " \t\r\n\"'");
+        while (word && *target == DISTRO_UNKNOWN) {
+            *target = distroFromId(word);
+            word = strtok(NULL, " \t\r\n\"'");
+        }
+    }
+    fclose(file);
+    return byId != DISTRO_UNKNOWN ? byId : byLike;
 }
 
-// Print usage information
-void printHelp() {
-    printf("Usage: AltPkg - Universal Package Manager Wrapper\n");
-    printf("Supported distributions: Debian/Ubuntu (apt), Arch Linux (pacman), Gentoo (emerge)\n");
-    printf("Commands:\n");
-    printf("  install <package>: Install a package\n");
-    printf("  remove <package>: Remove a package\n");
-    printf("  purge <package>: Completely remove a package and its config\n");
-    printf("  update: Sync package repositories\n");
-    printf("  upgrade: Update all installed packages\n");
-    printf("  search <package>: Search for a package\n");
-    printf("  help: Display this help information\n");
+// ALTPKG_DISTRO overrides detection; then os-release, then the package manager
+static Distro detectDistro(void) {
+    const char* forced = getenv("ALTPKG_DISTRO");
+    if (forced && *forced) return distroFromId(forced);
+
+    Distro distro = detectFromOsRelease();
+    if (distro != DISTRO_UNKNOWN) return distro;
+    if (commandExists("emerge")) return DISTRO_GENTOO;
+    if (commandExists("apt")) return DISTRO_DEBIAN;
+    if (commandExists("pacman")) return DISTRO_ARCH;
+    return DISTRO_UNKNOWN;
 }
 
-// Function to execute install command
-void executeInstall(Distro distro, const char* cmdPrefix, const char* package) {
-    char command[512];
-    switch (distro) {
-        case DISTRO_DEBIAN:
-            snprintf(command, sizeof(command), "%s apt install -y %s", cmdPrefix, package);
-            break;
-        case DISTRO_ARCH:
-            if (commandExists("yay")) {
-                snprintf(command, sizeof(command), "yay -S %s", package);
-            } else {
-                snprintf(command, sizeof(command), "%s pacman -S %s", cmdPrefix, package);
-            }
-            break;
-        case DISTRO_GENTOO:
-            snprintf(command, sizeof(command), "%s emerge --ask --verbose --quiet %s", cmdPrefix, package);
-            break;
-        default:
-            printf("Error: Unsupported distribution for install.\n");
-            return;
-    }
-    int result = system(command);
-    if (result != 0) {
-        printf("Error: Install command failed.\n");
-    }
-}
+/* ---------- command line parsing ---------- */
 
-// Function to execute remove command
-void executeRemove(Distro distro, const char* cmdPrefix, const char* package) {
-    char command[512];
-    switch (distro) {
-        case DISTRO_DEBIAN:
-            snprintf(command, sizeof(command), "%s apt remove -y %s", cmdPrefix, package);
-            break;
-        case DISTRO_ARCH:
-            if (commandExists("yay")) {
-                snprintf(command, sizeof(command), "yay -R %s", package);
-            } else {
-                snprintf(command, sizeof(command), "%s pacman -R %s", cmdPrefix, package);
-            }
-            break;
-        case DISTRO_GENTOO:
-            snprintf(command, sizeof(command), "%s emerge --deselect %s", cmdPrefix, package);
-            break;
-        default:
-            printf("Error: Unsupported distribution for remove.\n");
-            return;
-    }
-    int result = system(command);
-    if (result != 0) {
-        printf("Error: Remove command failed.\n");
+static void applyOption(Options* opts, char letter) {
+    switch (letter) {
+        case 'b': opts->source = SOURCE_BIN; break;
+        case 'B': opts->source = SOURCE_BIN_ONLY; break;
+        case 's': opts->source = SOURCE_BUILD; break;
+        case '1': opts->oneshot = 1; break;
+        case 'p': opts->pretend = 1; break;
+        case 'y': opts->yes = 1; break;
+        case 'i': opts->installed = 1; break;
+        case 'd': opts->description = 1; break;
+        case 'e': opts->exact = 1; break;
+        case 'a': opts->all = 1; break;
+        case 'f': opts->force = 1; break;
     }
 }
 
-// Function to execute purge command
-void executePurge(Distro distro, const char* cmdPrefix, const char* package) {
-    char command[512];
-    switch (distro) {
-        case DISTRO_DEBIAN:
-            if (package) {
-                snprintf(command, sizeof(command), "%s apt purge -y %s", cmdPrefix, package);
-            } else {
-                printf("Error: Package name required for purge on Debian.\n");
-                return;
-            }
-            break;
-        case DISTRO_ARCH:
-            if (package) {
-                if (commandExists("yay")) {
-                    snprintf(command, sizeof(command), "yay -Rns %s", package);
-                } else {
-                    snprintf(command, sizeof(command), "%s pacman -Rns %s", cmdPrefix, package);
-                }
-            } else {
-                printf("Error: Package name required for purge on Arch.\n");
-                return;
-            }
-            break;
-        case DISTRO_GENTOO:
-            if (package) {
-                snprintf(command, sizeof(command), "%s emerge --unmerge --depclean %s", cmdPrefix, package);
-            } else {
-                snprintf(command, sizeof(command), "%s emerge --depclean --ask", cmdPrefix);
-            }
-            break;
-        default:
-            printf("Error: Unsupported distribution for purge.\n");
-            return;
+static char longOptionLetter(const char* name) {
+    for (size_t i = 0; i < sizeof(OPTION_NAMES) / sizeof(OPTION_NAMES[0]); i++) {
+        if (strcmp(OPTION_NAMES[i].name, name) == 0) return OPTION_NAMES[i].letter;
     }
-    int result = system(command);
-    if (result != 0) {
-        printf("Error: Purge command failed.\n");
+    return '\0';
+}
+
+// Parse arguments of a command. 'allowed' lists the accepted option letters.
+// Returns 0 on success.
+static int parseOptions(Options* opts, const char* cmd, const char* allowed, int allowExtra,
+                        char** argv) {
+    for (; *argv; argv++) {
+        const char* arg = *argv;
+        if (strcmp(arg, "--") == 0 && allowExtra) {
+            while (*++argv) addArg(&opts->extra, *argv);
+            return 0;
+        }
+        if (arg[0] == '\0') {
+            fprintf(stderr, "Error: Empty argument for '%s'.\n", cmd);
+            return 1;
+        }
+        if (arg[0] != '-') {
+            addArg(&opts->names, arg);
+            continue;
+        }
+
+        char longLetter[2] = {0};
+        const char* letters = arg + 1;
+        if (arg[1] == '-') {
+            longLetter[0] = longOptionLetter(arg + 2);
+            letters = longLetter;
+        }
+        int valid = *letters != '\0';
+        for (const char* p = letters; *p && valid; p++) {
+            valid = strchr(allowed, *p) != NULL;
+            if (valid) applyOption(opts, *p);
+        }
+        if (!valid) {
+            fprintf(stderr, "Error: Unknown option '%s' for '%s'. Use 'help' for usage information.\n",
+                    arg, cmd);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* ---------- Gentoo ---------- */
+
+static int requireTool(const char* tool, const char* package) {
+    if (commandExists(tool)) return 0;
+    fprintf(stderr, "Error: '%s' not found. Install it with: altpkg install %s\n", tool, package);
+    return 1;
+}
+
+// emerge with the flags shared by all actions that change the system
+static Args emergeArgs(const Options* opts) {
+    return ARGS("emerge", opts->pretend ? "--pretend" : opts->yes ? "--ask=n" : "--ask", "--verbose");
+}
+
+static int runEmerge(const Options* opts, Args args) {
+    addAll(&args, &opts->extra);
+    return opts->pretend ? run(args) : runRoot(args);
+}
+
+static void addSourceFlags(Args* args, PackageSource source) {
+    switch (source) {
+        case SOURCE_DEFAULT:
+            break;
+        case SOURCE_BIN:
+            addArg(args, "--getbinpkg");
+            break;
+        case SOURCE_BIN_ONLY:
+            addArg(args, "--getbinpkg");
+            addArg(args, "--usepkgonly");
+            break;
+        case SOURCE_BUILD:
+            addArg(args, "--getbinpkg=n");
+            addArg(args, "--usepkg=n");
+            break;
     }
 }
 
-// Function to execute update command
-void executeUpdate(Distro distro, const char* cmdPrefix) {
-    char command[512];
-    int result;
-    switch (distro) {
-        case DISTRO_DEBIAN:
-            snprintf(command, sizeof(command), "%s apt update", cmdPrefix);
-            result = system(command);
-            break;
-        case DISTRO_ARCH:
-            if (commandExists("yay")) {
-                snprintf(command, sizeof(command), "yay -Sy");
-            } else {
-                snprintf(command, sizeof(command), "%s pacman -Sy", cmdPrefix);
+static int gentooInstall(const Options* opts) {
+    Args args = emergeArgs(opts);
+    addSourceFlags(&args, opts->source);
+    if (opts->oneshot) addArg(&args, "--oneshot");
+    addAll(&args, &opts->names);
+    return report("Install", runEmerge(opts, args));
+}
+
+static int gentooUpgrade(const Options* opts) {
+    Args args = emergeArgs(opts);
+    addSourceFlags(&args, opts->source);
+    addArg(&args, "--update");
+    addArg(&args, "--deep");
+    addArg(&args, "--newuse");
+    addArg(&args, "@world");
+    return report("Upgrade", runEmerge(opts, args));
+}
+
+// Without names this removes all packages nothing depends on
+static int gentooDepclean(const Options* opts, const Args* names) {
+    Args args = emergeArgs(opts);
+    addArg(&args, "--depclean");
+    if (names) addAll(&args, names);
+    return runEmerge(opts, args);
+}
+
+static int gentooPurge(const Options* opts) {
+    int result = 0;
+    if (opts->names.count > 0) result = gentooDepclean(opts, &opts->names);
+    if (result == 0) result = gentooDepclean(opts, NULL);
+    return report("Purge", result);
+}
+
+static int updateEixDatabase(void) {
+    if (!commandExists("eix-update")) return 0;
+    return report("eix-update", runRoot(ARGS("eix-update")));
+}
+
+// Sync the given repositories, or all of them if there are no names
+static int gentooSync(const Args* names) {
+    Args args = ARGS("emerge", "--sync");
+    if (names) addAll(&args, names);
+    int result = report("Sync", runRoot(args));
+    return result != 0 ? result : updateEixDatabase();
+}
+
+// eix exits with 1 both for "no matches" and for a missing database
+static int runEix(Args args) {
+    int result = run(args);
+    if (result == 1) {
+        char path[4096];
+        if (capture(ARGS("eix", "--print", "EIX_CACHEFILE"), path, sizeof(path)) == 0) {
+            path[strcspn(path, "\n")] = '\0';
+            if (path[0] && access(path, R_OK) != 0) {
+                fprintf(stderr, "Error: No readable eix database. Create it with: altpkg update\n");
             }
-            result = system(command);
-            break;
-        case DISTRO_GENTOO:
-            snprintf(command, sizeof(command), "%s emerge --sync", cmdPrefix);
-            result = system(command);
-            if (result == 0) {
-                int dummy = system("eix-update");
-                (void)dummy;
-            }
-            break;
-        default:
-            printf("Error: Unsupported distribution for update.\n");
-            return;
+        }
     }
-    if (result != 0) {
-        printf("Error: Update command failed.\n");
+    return result;
+}
+
+static int gentooSearch(const Options* opts) {
+    const char* pattern = opts->names.items[0];
+    if (commandExists("eix")) {
+        Args args = ARGS("eix");
+        if (opts->installed) addArg(&args, "-I");
+        if (opts->exact) addArg(&args, "-e");
+        if (opts->description) {
+            addArg(&args, "-s");
+            addArg(&args, "-S");
+        }
+        addArg(&args, pattern);
+        return runEix(args);
+    }
+    if (opts->installed || opts->exact) return requireTool("eix", "app-portage/eix");
+    return run(ARGS("emerge", opts->description ? "--searchdesc" : "--search", pattern));
+}
+
+static int runEquery(const char* module, const Args* names) {
+    if (requireTool("equery", "app-portage/gentoolkit") != 0) return 1;
+    Args args = ARGS("equery", module);
+    addAll(&args, names);
+    return run(args);
+}
+
+static int gentooInfo(const Options* opts) {
+    if (commandExists("eix")) return runEix(ARGS("eix", "-v", "-e", opts->names.items[0]));
+    return runEquery("meta", &opts->names);
+}
+
+static int gentooList(void) {
+    if (commandExists("eix")) return runEix(ARGS("eix", "-I", "-c"));
+    Args all = ARGS("*");
+    int result = runEquery("list", &all);
+    freeArgs(&all);
+    return result;
+}
+
+/* ---------- Gentoo overlays ---------- */
+
+static int containsWord(const char* text, const char* word) {
+    size_t len = strlen(word);
+    while (*text) {
+        text += strspn(text, " \t\n");
+        size_t current = strcspn(text, " \t\n");
+        if (current == len && strncmp(text, word, len) == 0) return 1;
+        text += current;
+    }
+    return 0;
+}
+
+// eselect also takes list indexes, but emerge --sync needs real names
+static int checkOverlayNames(const Args* names) {
+    for (size_t i = 0; i < names->count; i++) {
+        if (strspn(names->items[i], "0123456789") == strlen(names->items[i])) {
+            fprintf(stderr, "Error: Use the overlay name instead of the number '%s'.\n",
+                    names->items[i]);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// disable/remove: eselect may exit with 0 even if it refused, so check repos.conf
+static int overlayDrop(const char* action, const Options* opts) {
+    Args args = ARGS("eselect", "repository", action);
+    if (opts->force) addArg(&args, "-f");
+    addAll(&args, &opts->names);
+    int result = report("eselect repository", runRoot(args));
+    if (result != 0) return result;
+
+    static char repos[65536];
+    if (capture(ARGS("portageq", "get_repos", "/"), repos, sizeof(repos)) != 0) {
+        fprintf(stderr, "Error: Cannot verify the list of repositories.\n");
+        result = 1;
+    }
+    for (size_t i = 0; i < opts->names.count; i++) {
+        if (containsWord(repos, opts->names.items[i])) {
+            fprintf(stderr, "Error: Overlay '%s' is still enabled.\n", opts->names.items[i]);
+            result = 1;
+        }
+    }
+    int updated = updateEixDatabase();
+    return result != 0 ? result : updated;
+}
+
+static int gentooOverlay(char** argv) {
+    static const struct {
+        const char* name;
+        const char* allowed;
+        size_t min, max;
+        const char* usage;
+    } ACTIONS[] = {
+        {"list", "a", 0, 0, "list [-a]"},
+        {"enable", "", 1, (size_t)-1, "enable <name>..."},
+        {"add", "", 3, 3, "add <name> <sync-type> <sync-uri>"},
+        {"disable", "f", 1, (size_t)-1, "disable [-f] <name>..."},
+        {"remove", "f", 1, (size_t)-1, "remove [-f] <name>..."},
+        {"sync", "", 0, (size_t)-1, "sync [name...]"},
+    };
+    const size_t count = sizeof(ACTIONS) / sizeof(ACTIONS[0]);
+    const char* action = argv[0] ? argv[0] : "list";
+
+    size_t index = 0;
+    while (index < count && strcmp(ACTIONS[index].name, action) != 0) index++;
+    if (index == count) {
+        fprintf(stderr, "Error: Unknown overlay command '%s'. Use 'help' for usage information.\n", action);
+        return 1;
+    }
+
+    Options opts = {0};
+    int result = parseOptions(&opts, "overlay", ACTIONS[index].allowed, 0, argv[0] ? argv + 1 : argv);
+    if (result == 0 && (opts.names.count < ACTIONS[index].min || opts.names.count > ACTIONS[index].max)) {
+        fprintf(stderr, "Usage: altpkg overlay %s\n", ACTIONS[index].usage);
+        result = 1;
+    }
+    if (result == 0) result = checkOverlayNames(&opts.names);
+    if (result != 0) goto done;
+
+    if (strcmp(action, "sync") == 0) {
+        result = gentooSync(&opts.names);
+        goto done;
+    }
+
+    char ignored[16];
+    if (!commandExists("eselect") ||
+        capture(ARGS("eselect", "modules", "has", "repository"), ignored, sizeof(ignored)) != 0) {
+        fprintf(stderr, "Error: 'eselect repository' not found. Install it with: "
+                        "altpkg install app-eselect/eselect-repository\n");
+        result = 1;
+    } else if (strcmp(action, "list") == 0) {
+        Args args = ARGS("eselect", "repository", "list");
+        if (!opts.all) addArg(&args, "-i");
+        result = run(args);
+    } else if (strcmp(action, "disable") == 0 || strcmp(action, "remove") == 0) {
+        result = overlayDrop(action, &opts);
+    } else {  // enable, add
+        Args args = ARGS("eselect", "repository", action);
+        addAll(&args, &opts.names);
+        result = report("eselect repository", runRoot(args));
+        if (result == 0) {
+            // 'add' takes name, type and URI; only the name can be synced
+            Args names = {0};
+            size_t synced = strcmp(action, "add") == 0 ? 1 : opts.names.count;
+            for (size_t i = 0; i < synced; i++) addArg(&names, opts.names.items[i]);
+            result = gentooSync(&names);
+            freeArgs(&names);
+        }
+    }
+
+done:
+    freeArgs(&opts.names);
+    freeArgs(&opts.extra);
+    return result;
+}
+
+/* ---------- Debian and Arch ---------- */
+
+static int runApt(const char* action, const char* flag, const Options* opts) {
+    Args args = ARGS("apt", action);
+    if (flag) addArg(&args, flag);
+    addAll(&args, &opts->names);
+    addAll(&args, &opts->extra);
+    return runRoot(args);
+}
+
+// yay calls sudo on its own and must not run as root
+static int runPacman(const char* flags, const Options* opts) {
+    int yay = commandExists("yay");
+    Args args = ARGS(yay ? "yay" : "pacman", flags);
+    addAll(&args, &opts->names);
+    addAll(&args, &opts->extra);
+    return yay || strcmp(flags, "-Ss") == 0 ? run(args) : runRoot(args);
+}
+
+/* ---------- commands ---------- */
+
+static void printHelp(void) {
+    printf(
+        "Usage: altpkg <command> [options] [arguments]\n"
+        "AltPkg - Universal Package Manager Wrapper\n"
+        "Supported distributions: Debian/Ubuntu (apt), Arch Linux (pacman), Gentoo (emerge)\n"
+        "\n"
+        "Commands:\n"
+        "  install <package>...   Install packages\n"
+        "  remove <package>...    Remove packages\n"
+        "  purge <package>...     Remove packages and what they leave behind\n"
+        "  update                 Sync package repositories\n"
+        "  upgrade                Update all installed packages\n"
+        "  search <pattern>       Search for a package\n"
+        "  help                   Display this help information\n"
+        "\n"
+        "Gentoo only:\n"
+        "  info <package>         Show versions, USE flags and homepage\n"
+        "  list                   List installed packages\n"
+        "  files <package>...     List files installed by a package\n"
+        "  owner <file>...        Find the package that owns a file\n"
+        "  depends <package>...   List packages that depend on a package\n"
+        "  overlay list [-a]      List enabled (-a: all available) overlays\n"
+        "  overlay enable <name>...\n"
+        "                         Enable and sync overlays from the official list\n"
+        "  overlay add <name> <sync-type> <sync-uri>\n"
+        "                         Add and sync a custom overlay\n"
+        "  overlay disable [-f] <name>...\n"
+        "                         Disable overlays, keep their files\n"
+        "  overlay remove [-f] <name>...\n"
+        "                         Remove overlays and their files\n"
+        "  overlay sync [name...] Sync the given overlays, or everything\n"
+        "\n"
+        "Gentoo options:\n"
+        "  -b, --bin              Use binary packages when available (install, upgrade)\n"
+        "  -B, --bin-only         Use only binary packages (install, upgrade)\n"
+        "  -s, --source           Always build from source (install, upgrade)\n"
+        "  -1, --oneshot          Do not add to the world file (install)\n"
+        "  -p, --pretend          Only show what would be done (install, remove, purge, upgrade)\n"
+        "  -y, --yes              Do not ask for confirmation (install, remove, purge, upgrade)\n"
+        "  -i, --installed        Only installed packages (search)\n"
+        "  -d, --description      Search descriptions too (search)\n"
+        "  -e, --exact            Match the exact name (search)\n"
+        "  -f, --force            Allow dropping overlays not on the official list\n"
+        "  --                     Pass everything after it to the package manager\n"
+        "\n"
+        "On Gentoo 'remove' keeps packages that others still need. 'purge' also removes\n"
+        "all orphaned dependencies; without a package it does only that. Modified files\n"
+        "in /etc are protected by Portage and stay in place.\n");
+}
+
+typedef enum {
+    CMD_INSTALL, CMD_REMOVE, CMD_PURGE, CMD_UPDATE, CMD_UPGRADE, CMD_SEARCH,
+    CMD_INFO, CMD_LIST, CMD_FILES, CMD_OWNER, CMD_DEPENDS
+} CommandId;
+
+typedef struct {
+    const char* name;
+    CommandId id;
+    const char* options;  // option letters accepted on Gentoo
+    size_t min, max;      // number of positional arguments
+    int allowExtra;       // accepts "-- ..."
+    int gentooOnly;
+} Command;
+
+#define ANY ((size_t)-1)
+
+static const Command COMMANDS[] = {
+    {"install", CMD_INSTALL, "bBs1py", 1, ANY, 1, 0},
+    {"remove", CMD_REMOVE, "py", 1, ANY, 1, 0},
+    {"purge", CMD_PURGE, "py", 0, ANY, 1, 0},
+    {"update", CMD_UPDATE, "", 0, 0, 0, 0},
+    {"upgrade", CMD_UPGRADE, "bBspy", 0, 0, 1, 0},
+    {"search", CMD_SEARCH, "ide", 1, 1, 0, 0},
+    {"info", CMD_INFO, "", 1, 1, 0, 1},
+    {"list", CMD_LIST, "", 0, 0, 0, 1},
+    {"files", CMD_FILES, "", 1, ANY, 0, 1},
+    {"owner", CMD_OWNER, "", 1, ANY, 0, 1},
+    {"depends", CMD_DEPENDS, "", 1, ANY, 0, 1},
+};
+
+static int runGentoo(CommandId id, const Options* opts) {
+    switch (id) {
+        case CMD_INSTALL: return gentooInstall(opts);
+        case CMD_REMOVE:  return report("Remove", gentooDepclean(opts, &opts->names));
+        case CMD_PURGE:   return gentooPurge(opts);
+        case CMD_UPDATE:  return gentooSync(NULL);
+        case CMD_UPGRADE: return gentooUpgrade(opts);
+        case CMD_SEARCH:  return gentooSearch(opts);
+        case CMD_INFO:    return gentooInfo(opts);
+        case CMD_LIST:    return gentooList();
+        case CMD_FILES:   return runEquery("files", &opts->names);
+        case CMD_OWNER:   return runEquery("belongs", &opts->names);
+        case CMD_DEPENDS: return runEquery("depends", &opts->names);
+    }
+    return 1;
+}
+
+static int runDebian(CommandId id, const Options* opts) {
+    switch (id) {
+        case CMD_INSTALL: return report("Install", runApt("install", "-y", opts));
+        case CMD_REMOVE:  return report("Remove", runApt("remove", "-y", opts));
+        case CMD_PURGE:   return report("Purge", runApt("purge", "-y", opts));
+        case CMD_UPDATE:  return report("Update", runApt("update", NULL, opts));
+        case CMD_UPGRADE: return report("Upgrade", runApt("upgrade", "-y", opts));
+        case CMD_SEARCH:  return run(ARGS("apt-cache", "search", opts->names.items[0]));
+        default:          return 1;
     }
 }
 
-// Function to execute upgrade command
-void executeUpgrade(Distro distro, const char* cmdPrefix) {
-    char command[512];
-    switch (distro) {
-        case DISTRO_DEBIAN:
-            snprintf(command, sizeof(command), "%s apt upgrade -y", cmdPrefix);
-            break;
-        case DISTRO_ARCH:
-            if (commandExists("yay")) {
-                snprintf(command, sizeof(command), "yay -Syu");
-            } else {
-                snprintf(command, sizeof(command), "%s pacman -Syu", cmdPrefix);
-            }
-            break;
-        case DISTRO_GENTOO:
-            snprintf(command, sizeof(command), "%s emerge --ask --verbose --deep --update --newuse --quiet @world", cmdPrefix);
-            break;
-        default:
-            printf("Error: Unsupported distribution for upgrade.\n");
-            return;
-    }
-    int result = system(command);
-    if (result != 0) {
-        printf("Error: Upgrade command failed.\n");
+static int runArch(CommandId id, const Options* opts) {
+    switch (id) {
+        case CMD_INSTALL: return report("Install", runPacman("-S", opts));
+        case CMD_REMOVE:  return report("Remove", runPacman("-R", opts));
+        case CMD_PURGE:   return report("Purge", runPacman("-Rns", opts));
+        case CMD_UPDATE:  return report("Update", runPacman("-Sy", opts));
+        case CMD_UPGRADE: return report("Upgrade", runPacman("-Syu", opts));
+        case CMD_SEARCH:  return runPacman("-Ss", opts);
+        default:          return 1;
     }
 }
 
-// Function to execute search command
-void executeSearch(Distro distro, const char* package) {
-    char command[512];
-    switch (distro) {
-        case DISTRO_DEBIAN:
-            snprintf(command, sizeof(command), "apt-cache search %s", package);
-            break;
-        case DISTRO_ARCH:
-            if (commandExists("yay")) {
-                snprintf(command, sizeof(command), "yay -Ss %s", package);
-            } else {
-                snprintf(command, sizeof(command), "pacman -Ss %s", package);
-            }
-            break;
-        case DISTRO_GENTOO:
-            if (commandExists("eix")) {
-                snprintf(command, sizeof(command), "eix %s", package);
-            } else {
-                printf("Error: eix not found. Install eix for search on Gentoo.\n");
-                return;
-            }
-            break;
-        default:
-            printf("Error: Unsupported distribution for search.\n");
-            return;
+static int gentooOnlyError(const char* cmd) {
+    fprintf(stderr, "Error: '%s' is only supported on Gentoo.\n", cmd);
+    return 1;
+}
+
+static int runCommand(const Command* command, Distro distro, char** argv) {
+    int gentoo = distro == DISTRO_GENTOO;
+    if (command->gentooOnly && !gentoo) return gentooOnlyError(command->name);
+
+    // Only Gentoo can purge without a package (plain depclean)
+    size_t min = command->id == CMD_PURGE && !gentoo ? 1 : command->min;
+
+    Options opts = {0};
+    int result = parseOptions(&opts, command->name, gentoo ? command->options : "",
+                              command->allowExtra, argv);
+    if (result == 0 && opts.names.count < min) {
+        fprintf(stderr, "Error: Missing argument for '%s' command.\n", command->name);
+        result = 1;
+    } else if (result == 0 && opts.names.count > command->max) {
+        fprintf(stderr, "Error: Unexpected argument '%s' for '%s' command.\n",
+                opts.names.items[command->max], command->name);
+        result = 1;
     }
-    int result = system(command);
-    if (result != 0) {
-        printf("Error: Search command failed.\n");
+    if (result == 0) {
+        result = gentoo                      ? runGentoo(command->id, &opts)
+                 : distro == DISTRO_DEBIAN ? runDebian(command->id, &opts)
+                                             : runArch(command->id, &opts);
     }
+    freeArgs(&opts.names);
+    freeArgs(&opts.extra);
+    return result;
 }
 
 int main(int argc, char* argv[]) {
     if (argc < 2) {
-        printf("Error: Missing command. Use 'help' for usage information.\n");
+        fprintf(stderr, "Error: Missing command. Use 'help' for usage information.\n");
         return 1;
     }
 
-    // Detect distribution
+    const char* cmd = argv[1];
+    if (strcmp(cmd, "help") == 0 || strcmp(cmd, "--help") == 0 || strcmp(cmd, "-h") == 0) {
+        printHelp();
+        return 0;
+    }
+
     Distro distro = detectDistro();
     if (distro == DISTRO_UNKNOWN) {
-        printf("Error: Unsupported Linux distribution.\n");
+        fprintf(stderr, "Error: Unsupported Linux distribution.\n");
         return 1;
     }
 
-    // Get the command prefix
-    const char* cmdPrefix = getCommandPrefix();
-    if (strcmp(cmdPrefix, "") == 0 && distro != DISTRO_ARCH) {  // Arch may not need sudo for some commands
-        printf("Error: Neither 'sudo' nor 'doas' is available in the system.\n");
-        return 1;
+    if (strcmp(cmd, "overlay") == 0) {
+        return distro == DISTRO_GENTOO ? gentooOverlay(argv + 2) : gentooOnlyError(cmd);
     }
-
-    // Get the command
-    const char* cmd = argv[1];
-
-    if (strcmp(cmd, "install") == 0) {
-        if (argc < 3) {
-            printf("Error: Missing package name for 'install' command.\n");
-            return 1;
-        }
-        executeInstall(distro, cmdPrefix, argv[2]);
-    } else if (strcmp(cmd, "remove") == 0) {
-        if (argc < 3) {
-            printf("Error: Missing package name for 'remove' command.\n");
-            return 1;
-        }
-        executeRemove(distro, cmdPrefix, argv[2]);
-    } else if (strcmp(cmd, "purge") == 0) {
-        const char* package = (argc >= 3) ? argv[2] : NULL;
-        executePurge(distro, cmdPrefix, package);
-    } else if (strcmp(cmd, "update") == 0) {
-        executeUpdate(distro, cmdPrefix);
-    } else if (strcmp(cmd, "upgrade") == 0) {
-        executeUpgrade(distro, cmdPrefix);
-    } else if (strcmp(cmd, "search") == 0) {
-        if (argc < 3) {
-            printf("Error: Missing package name for 'search' command.\n");
-            return 1;
-        }
-        executeSearch(distro, argv[2]);
-    } else if (strcmp(cmd, "help") == 0) {
-        printHelp();
-    } else {
-        printf("Error: Unknown command '%s'. Use 'help' for usage information.\n", cmd);
-        return 1;
+    for (size_t i = 0; i < sizeof(COMMANDS) / sizeof(COMMANDS[0]); i++) {
+        if (strcmp(COMMANDS[i].name, cmd) == 0) return runCommand(&COMMANDS[i], distro, argv + 2);
     }
-
-    return 0;
+    fprintf(stderr, "Error: Unknown command '%s'. Use 'help' for usage information.\n", cmd);
+    return 1;
 }
