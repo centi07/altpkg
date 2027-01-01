@@ -139,6 +139,9 @@ done
 R=root:
 [ "$(id -u)" = 0 ] && R=
 
+# An altpkg that hangs or calls itself again and again must not take the system with it
+limit=$(command -v timeout) && limit="$limit -s KILL 20"
+
 # prints <json lines>: the last run printed exactly this array
 prints() {
     count=$((count + 1))
@@ -156,7 +159,7 @@ expect() {
     count=$((count + 1))
     : > "$log"
     rm -f "$log.dropped"
-    (cd "$work/cwd" && PATH=$work/bin exec "$altpkg" "$@") > "$work/out" 2>&1
+    (cd "$work/cwd" && PATH=$work/bin exec $limit "$altpkg" "$@") > "$work/out" 2>&1
     got_code=$?
     got=$(cat "$log")
     if [ "$got_code" != "$code" ] || [ "$got" != "$wanted" ]; then
@@ -614,7 +617,78 @@ says "Nothing to add"
 NEEDS="[ebuild  N     ] a/b-1" expect 0 "" testing -j b
 prints_nothing
 expect 1 "" testing
-rm -r "$work/root/etc/portage"
+
+# testing list and remove
+expect 1 "" testing remove
+expect 1 "" testing list a/b
+rm -rf "$keywords"
+expect 0 "" testing list -j
+prints_nothing
+expect 0 "" testing list
+says "Nothing in"
+expect 1 "" testing remove a/b
+says "'a/b' is not in"
+mkdir "$keywords"  # fails if it was created for nothing
+mine="# mine
+## overlay x
+*/*::x ~amd64
+
+## a
+a/one ~amd64
+a/two-d ~amd64 # why
+
+## my b
+b/one
+=b/two-1.2-r1* **
+
+## c
+c/one ~amd64
+# a note
+
+## d
+d/one ~amd64
+>=d/two-1:0 ~amd64  ~arm64"
+printf '%s\n' "$mine" > "$keywords/packages"
+mkdir -p "$work/root/var/db/pkg/a/one-more-1" "$work/root/var/db/pkg/a/two-d-1.2-r3" "$work/root/var/db/pkg/b/two-3" \
+    "$work/root/var/db/pkg/d/-MERGING-one-1" "$work/root/var/db/pkg/d/two-0_p1"
+expect 0 "" testing list --json
+prints '  {"name": "*/*::x", "keyword": "~amd64", "group": null, "installed": null},
+  {"name": "a/one", "keyword": "~amd64", "group": "a", "installed": false},
+  {"name": "a/two-d", "keyword": "~amd64", "group": "a", "installed": true},
+  {"name": "b/one", "keyword": null, "group": "b", "installed": false},
+  {"name": "=b/two-1.2-r1*", "keyword": "**", "group": "b", "installed": true},
+  {"name": "c/one", "keyword": "~amd64", "group": "c", "installed": false},
+  {"name": "d/one", "keyword": "~amd64", "group": "d", "installed": false},
+  {"name": ">=d/two-1:0", "keyword": "~amd64  ~arm64", "group": "d", "installed": true}'
+expect 0 "" testing list
+says "a/one ~amd64  (not installed)"
+expect 1 "" testing remove a/one a/two
+expect 1 "" testing remove a/on
+expect 1 "" testing remove "#"
+expect 1 "" testing remove ""
+same "$mine"  # all or nothing
+expect 0 "" testing remove a/one
+says "Nothing was uninstalled"
+same "$(printf '%s' "$mine" | sed '/^a.one/d')"
+expect 0 "" testing remove a/two-d b/one '=b/two-1.2-r1*' c/one d/one '>=d/two-1:0'
+same "# mine
+## overlay x
+*/*::x ~amd64
+
+## my b
+
+## c
+# a note"
+expect 0 "" testing apply z/a
+expect 0 "" testing remove z/a '*/*::x'
+same "# mine
+## overlay x
+
+## my b
+
+## c
+# a note"
+rm -r "$work/root/etc/portage" "$work/root/var/db/pkg/a" "$work/root/var/db/pkg/b" "$work/root/var/db/pkg/d"
 
 # settings
 conf=$work/root/etc/altpkg/altpkg.conf gui=$work/root/etc/altpkg/gui/gui.conf

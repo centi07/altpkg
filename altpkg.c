@@ -2126,6 +2126,52 @@ static void addKeyword(Args* lines, const char* package, const char* keyword) {
     addArg(lines, line);
 }
 
+// Whether the line is "## category", with the category of the atom
+static int isHeadingOf(const char* line, const char* atom) {
+    atom += strspn(atom, "<>=~");
+    size_t length = strcspn(atom, "/");
+    return strncmp(line, "## ", 3) == 0 && strncmp(line + 3, atom, length) == 0 &&
+           line[3 + length + strspn(line + 3 + length, " \t")] == '\0';
+}
+
+static void dropLine(Args* lines, size_t index) {
+    free((char*)lines->items[index]);
+    lines->count--;
+    memmove(&lines->items[index], &lines->items[index + 1], (lines->count - index) * sizeof(*lines->items));
+}
+
+static int isBlank(const char* line) { return line[strspn(line, " \t")] == '\0'; }
+
+// Remove all lines for exactly this atom. The heading "## category" goes too if nothing
+// is left below it. Returns 0 if there is no such line.
+static int removeKeyword(Args* lines, const char* atom) {
+    int found = 0;
+    for (size_t i = 0; i < lines->count;) {
+        const char* text = lines->items[i] + strspn(lines->items[i], " \t");
+        size_t length = strcspn(text, " \t#");
+        if (length == 0 || length != strlen(atom) || strncmp(text, atom, length) != 0) {
+            i++;
+            continue;
+        }
+        found = 1;
+        dropLine(lines, i);
+        int empty = i == lines->count || isBlank(lines->items[i]) || strncmp(lines->items[i], "##", 2) == 0;
+        if (!empty || i == 0 || !isHeadingOf(lines->items[i - 1], atom)) continue;
+        // Something else may follow after a blank line, but before the next heading
+        size_t next = i;
+        while (next < lines->count && isBlank(lines->items[next])) next++;
+        if (next < lines->count && strncmp(lines->items[next], "##", 2) != 0) continue;
+        dropLine(lines, --i);
+        if (i < lines->count && isBlank(lines->items[i])) {
+            dropLine(lines, i);
+        } else if (i > 0 && i == lines->count && isBlank(lines->items[i - 1])) {
+            dropLine(lines, --i);
+        }
+    }
+    return found;
+}
+
+// Add the keyword for these packages, or without a keyword remove these atoms
 static int writeKeywords(const Args* names, const char* keyword) {
     char path[4096], directory[4096], temporary[4200];
     if (!keywordsPath(path, sizeof(path))) return 1;
@@ -2134,7 +2180,7 @@ static int writeKeywords(const Args* names, const char* keyword) {
     free(target);
     snprintf(directory, sizeof(directory), "%.*s", (int)(strrchr(path, '/') - path), path);
     umask(022);
-    mkdir(directory, 0755);  // may exist
+    if (keyword) mkdir(directory, 0755);  // may exist
 
     struct stat st;
     int exists = stat(path, &st) == 0;
@@ -2150,10 +2196,17 @@ static int writeKeywords(const Args* names, const char* keyword) {
         if (rest || *line) addArg(&lines, strdup(line));
     }
     size_t before = lines.count;
-    for (size_t i = 0; i < names->count; i++) addKeyword(&lines, names->items[i], keyword);
-
     int result = 0;
-    if (lines.count > before) {
+    for (size_t i = 0; i < names->count; i++) {
+        if (keyword) {
+            addKeyword(&lines, names->items[i], keyword);
+        } else if (!removeKeyword(&lines, names->items[i])) {
+            fprintf(stderr, "Error: '%s' is not in %s\n", names->items[i], path);
+            result = 1;
+        }
+    }
+
+    if (result == 0 && lines.count != before) {
         // Portage ignores files that start with a dot
         snprintf(temporary, sizeof(temporary), "%s/.altpkg.XXXXXX", directory);
         int fd = mkstemp(temporary);
@@ -2175,8 +2228,15 @@ static int writeKeywords(const Args* names, const char* keyword) {
 }
 
 // testing apply: runs as root, also for altpkg-gui through pkexec
+// With --remove first, remove entries instead. This never calls sudo.
 static int testingApply(char** argv) {
     Args names = {0};
+    if (*argv && strcmp(*argv, "--remove") == 0) {
+        while (*++argv) addArg(&names, *argv);
+        int removed = writeKeywords(&names, NULL);
+        freeArgs(&names);
+        return removed;
+    }
     for (; *argv; argv++) {
         if (!isPackageName(*argv)) {
             fprintf(stderr, "Error: '%s' is not a package like category/name.\n", *argv);
@@ -2265,6 +2325,111 @@ static int neededKeywords(PackageList* list, const Options* opts) {
         return 1;
     }
     return 0;
+}
+
+// Whether the package of the atom is installed, in any version, slot and from any
+// repository. Returns -1 if the atom is not for a single package.
+static int isAtomInstalled(const char* atom) {
+    char name[512], path[1024], directory[4096];
+    const size_t operators = strspn(atom, "<>=~");
+    snprintf(name, sizeof(name), "%s", atom + operators);
+    name[strcspn(name, ":[")] = '\0';
+    if (operators > 0) {
+        size_t length = strlen(name);
+        if (length > 0 && name[length - 1] == '*') name[length - 1] = '\0';  // =a/b-1*
+        if (!cutAtom(name)) return -1;
+    }
+    if (!isPackageName(name)) return -1;
+    char* package = strchr(name, '/');
+    *package++ = '\0';
+    snprintf(path, sizeof(path), "/var/db/pkg/%s", name);
+    DIR* dir = systemPath(directory, sizeof(directory), path) ? opendir(directory) : NULL;
+    int found = 0;
+    for (struct dirent* entry; dir && !found && (entry = readdir(dir));) {
+        char installed[512];
+        snprintf(installed, sizeof(installed), "%s", entry->d_name);
+        found = entry->d_name[0] != '-' && cutAtom(installed) && strcmp(installed, package) == 0;
+    }
+    if (dir) closedir(dir);
+    return found;
+}
+
+// testing list: what the file accepts now
+static int testingList(int json) {
+    char path[4096];
+    if (!keywordsPath(path, sizeof(path))) return 1;
+    char* text = readText(path);
+    if (!text && errno != ENOENT) {
+        fprintf(stderr, "Error: Cannot read %s: %s\n", path, strerror(errno));
+        return 1;
+    }
+    int count = 0;
+    char* rest = text;
+    if (json) printf("[");
+    for (char* line; (line = nextField(&rest, '\n'));) {
+        line[strcspn(line, "#\r")] = '\0';
+        line += strspn(line, " \t");
+        size_t length = strcspn(line, " \t");
+        if (length == 0) continue;
+        char* keywords = line + length;
+        if (*keywords) *keywords++ = '\0';
+        keywords += strspn(keywords, " \t");
+        for (size_t end = strlen(keywords); end > 0 && strchr(" \t", keywords[end - 1]);) keywords[--end] = '\0';
+        const int installed = isAtomInstalled(line);
+        if (!json) {
+            printf("%s%s%s%s\n", line, *keywords ? " " : "", keywords, installed == 0 ? "  (not installed)" : "");
+            count++;
+            continue;
+        }
+        const char* category = line + strspn(line, "<>=~");
+        length = strcspn(category, "/");
+        printf("%s\n  {\"name\": ", count++ > 0 ? "," : "");
+        printJsonString(line, strlen(line));
+        printJsonField("keyword", orNull(keywords));
+        printf(", \"group\": ");
+        if (installed < 0) {
+            printf("null");
+        } else {
+            printJsonString(category, length);
+        }
+        printf(", \"installed\": %s}", installed < 0 ? "null" : installed ? "true" : "false");
+    }
+    if (json) {
+        printf("%s]\n", count > 0 ? "\n" : "");
+    } else if (count == 0) {
+        printf("Nothing in %s\n", path);
+    }
+    free(text);
+    return 0;
+}
+
+// testing list, remove and apply. Anything else is a package.
+static int testingCommand(const char* action, char** argv) {
+    if (strcmp(action, "apply") == 0) return testingApply(argv);
+    const int list = strcmp(action, "list") == 0;
+    Options opts = {0};
+    int result = parseOptions(&opts, "testing", list ? "j" : "", "", 0, argv);
+    if (result == 0 && list && opts.names.count > 0) {
+        fprintf(stderr, "Error: Unexpected argument '%s' for 'testing list'.\n", opts.names.items[0]);
+        result = 1;
+    } else if (result == 0 && !list && opts.names.count == 0) {
+        fprintf(stderr, "Error: Missing argument for 'testing remove'.\n");
+        result = 1;
+    } else if (result == 0 && list) {
+        result = testingList(opts.json);
+    } else if (result == 0) {
+        if (geteuid() == 0) {
+            result = writeKeywords(&opts.names, NULL);
+        } else {
+            Args args = ARGS("testing", "apply", "--remove");
+            addAll(&args, &opts.names);
+            result = runSelfAsRoot(args);
+        }
+        if (result == 0) printf("Removed. Nothing was uninstalled.\n");
+    }
+    freeArgs(&opts.names);
+    freeArgs(&opts.extra);
+    return result;
 }
 
 static int gentooTesting(const Options* opts) {
@@ -3291,6 +3456,9 @@ static void printHelp(void) {
         "  -K, --no-kernels       Keep them, even if the settings say otherwise (clean)\n"
         "  testing <package>...   Accept versions of the testing branch for these packages and\n"
         "                         what they need, in package.accept_keywords; asks first\n"
+        "  testing list           List what is accepted there\n"
+        "  testing remove <package>...\n"
+        "                         No longer accept them; uninstalls nothing\n"
         "  news                   List the news of Gentoo\n"
         "  news read [all|item]...\n"
         "                         Show the unread (or other) news and mark them as read\n"
@@ -3442,8 +3610,9 @@ int main(int argc, char* argv[]) {
         return 0;
     }
 
-    if (strcmp(cmd, "testing") == 0 && argc > 2 && strcmp(argv[2], "apply") == 0 && distro == DISTRO_GENTOO) {
-        return testingApply(argv + 3);
+    if (strcmp(cmd, "testing") == 0 && argc > 2 && distro == DISTRO_GENTOO &&
+        (strcmp(argv[2], "apply") == 0 || strcmp(argv[2], "list") == 0 || strcmp(argv[2], "remove") == 0)) {
+        return testingCommand(argv[2], argv + 3);
     }
     int news = strcmp(cmd, "news") == 0;
     if (news || strcmp(cmd, "overlay") == 0) {

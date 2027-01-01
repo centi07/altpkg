@@ -226,6 +226,11 @@ So later testing versions are accepted too. The rest of the file stays as it is.
 `-p` it only shows the list, and `-y` does not ask. If a package also needs other USE
 flags, a license or something masked, it says so and changes nothing.
 
+After you remove such a package, its entry stays in the file. `testing list` shows all
+entries and marks those that are not installed, and `testing remove <package>...` takes
+them out again, with the heading if nothing is left below it. It uninstalls nothing. An
+entry with a version or a slot has to be written as in the file, in quotes.
+
 ### News
 
 | Command | Effect |
@@ -301,6 +306,15 @@ language of the system if there is a translation:
 
 `altpkg testing --json <package>` prints what would be added, as `name`, `version` and
 `keyword`. Without anything to add you get `[]`.
+
+`altpkg testing list --json` prints what is accepted now. `group` is the category from
+Portage. It and `installed` are `null` for entries that are not for a single package:
+
+```json
+[
+  {"name": "games-action/abuse", "keyword": "~amd64", "group": "games-action", "installed": false}
+]
+```
 
 `altpkg category --json` prints the names of the categories.
 
