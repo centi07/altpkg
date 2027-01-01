@@ -98,9 +98,12 @@ altpkg update   # also builds the eix database
 | `depends <package>...` | `equery depends` | `apt-cache rdepends` | `pactree -r` |
 | `clean` | `eclean-dist`, `eclean-pkg`, build files | `apt-get clean` | `paccache -r` |
 | `config` | `dispatch-conf` | – | `pacdiff` |
+| `category [name]` | `eix` | `apt-cache dumpavail` | – |
 
 `depends` lists installed packages that depend on the given one. `config` reviews new
 versions of configuration files you have changed; `config -p` only lists them.
+`category` lists the packages of a category like `games` or `internet`, and without a
+name the categories. They are groups of Gentoo categories or Debian sections.
 `altpkg help` lists every command and option.
 
 | Option | Works with | Effect |
@@ -113,7 +116,7 @@ versions of configuration files you have changed; `config -p` only lists them.
 | `-e`, `--exact` | `search` | Only the exact name |
 | `-u`, `--upgradable` | `list` | Only packages with a newer version, as of the last `update` |
 | `-a`, `--all` | `list -u` | Also newer versions that are held back, on Gentoo with the packages that need the old one |
-| `-j`, `--json` | `search`, `info`, `list`, `config` | Print JSON, see [Scripting](#scripting) |
+| `-j`, `--json` | `search`, `info`, `list`, `config`, `category`, `news` | Print JSON, see [Scripting](#scripting) |
 
 Good to know:
 
@@ -203,17 +206,27 @@ packages are a separate step: `altpkg purge`.
 altpkg overlay add my-overlay git https://example.org/my-overlay.git
 ```
 
+### News
+
+| Command | Effect |
+|---|---|
+| `news` | List the news of Gentoo that matter on this system |
+| `news read` | Show the unread ones and mark them as read (`all`, or names or numbers from the list) |
+| `news mark` | Only mark them as read, all or the given ones |
+
+Marking needs root, or membership in the group `portage`.
+
 ## Scripting
 
 altpkg returns the exit code of the package manager, and prints its own errors
 to stderr.
 
-`search`, `info` and `list` print JSON with `--json`. The format is the same on
+`search`, `info`, `list` and `category <name>` print JSON with `--json`. The format is the same on
 every distribution: an array of packages, also for `info`.
 
 ```json
 [
-  {"name": "app-misc/jq", "installed": ["1.8.1"], "installed_from": "source", "available": "1.8.2", "available_from": "binary", "repository": "gentoo", "homepage": "https://jqlang.github.io/jq/", "description": "A lightweight and flexible command-line JSON processor"}
+  {"name": "app-misc/jq", "installed": ["1.8.1"], "installed_from": "source", "available": "1.8.2", "available_from": "binary", "repository": "gentoo", "homepage": "https://jqlang.github.io/jq/", "description": "A lightweight and flexible command-line JSON processor", "category": "system"}
 ]
 ```
 
@@ -226,6 +239,7 @@ every distribution: an array of packages, also for `info`.
   match. On Arch `aur` is also used for installed packages from any other place.
 - Everything except `name` and `installed` is `null` if unknown. Debian never
   has a `repository`, and on Arch `search` has a `homepage` only with `-i`.
+- `category` is missing if unknown, and always on Arch.
 - Without matches you get `[]` and a non-zero exit code. Errors go to stderr.
 - With `list --upgradable`, `available` is the newer version. On Gentoo the list has
   only what `emerge -uDN @world` would update now, without versions held back by
@@ -253,6 +267,17 @@ only root can see:
   {"file": "/etc/foo.conf", "update": "/etc/._cfg0000_foo.conf"}
 ]
 ```
+
+`altpkg news --json` prints the news of Gentoo, the newest first. The text is in the
+language of the system if there is a translation:
+
+```json
+[
+  {"id": "2026-10-15-plasma68-retires-x11", "repository": "gentoo", "unread": true, "title": "KDE Plasma 6.8 retires X11 session", "author": "…", "date": "2026-10-15", "text": "…"}
+]
+```
+
+`altpkg category --json` prints the names of the categories.
 
 `altpkg settings --json` prints the settings with their `value`, `default` and
 either `choices` or `min` and `max`.

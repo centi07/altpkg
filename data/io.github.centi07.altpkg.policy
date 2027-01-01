@@ -20,4 +20,19 @@
     <annotate key="org.freedesktop.policykit.exec.path">@BINDIR@/altpkg</annotate>
     <annotate key="org.freedesktop.policykit.exec.argv1">settings</annotate>
   </action>
+  <!-- Only for "pkexec altpkg news ...", which marks news of Gentoo as read -->
+  <action id="io.github.centi07.altpkg.news">
+    <description>Mark news of Gentoo as read</description>
+    <description xml:lang="pl">Oznaczanie newsów Gentoo jako przeczytane</description>
+    <message>Authentication is required to mark news of Gentoo as read</message>
+    <message xml:lang="pl">Oznaczenie newsów Gentoo jako przeczytane wymaga uwierzytelnienia</message>
+    <icon_name>mail-mark-read</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">@BINDIR@/altpkg</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">news</annotate>
+  </action>
 </policyconfig>

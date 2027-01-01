@@ -2,6 +2,7 @@
 
 #include <dirent.h>
 #include <errno.h>
+#include <fnmatch.h>
 #include <fcntl.h>
 #include <glob.h>
 #include <signal.h>
@@ -28,7 +29,7 @@ typedef enum {
 typedef enum {
     CMD_INSTALL, CMD_REMOVE, CMD_PURGE, CMD_UPDATE, CMD_UPGRADE, CMD_SEARCH,
     CMD_INFO, CMD_LIST, CMD_FILES, CMD_OWNER, CMD_DEPENDS,
-    CMD_CLEAN, CMD_CONFIG
+    CMD_CLEAN, CMD_CONFIG, CMD_CATEGORY
 } CommandId;
 
 // NULL-terminated argument vector for a child process
@@ -154,6 +155,7 @@ static const Setting SETTINGS[] = {
     {"gui.watch_changes", "yes no", 0, 0, "yes"},
     {"gui.show_held", "yes no", 0, 0, "yes"},
     {"gui.config_reminder", "yes no", 0, 0, "yes"},
+    {"gui.news_reminder", "yes no", 0, 0, "yes"},
     {"gui.close_terminal", "yes no", 0, 0, "no"},
     {"gui.terminal_font_size", NULL, 0, 40, "0"},
     {"gui.language", "auto en pl", 0, 0, "auto"},
@@ -555,6 +557,86 @@ static int parseOptions(Options* opts, const char* cmd, const char* allowed, con
     return 0;
 }
 
+/* ---------- categories ---------- */
+
+// Groups of Gentoo categories and Debian sections. The first match counts, and the
+// last group gets everything else.
+typedef struct {
+    const char* name;
+    const char* gentoo;
+    const char* debian;
+} Category;
+
+static const Category CATEGORIES[] = {
+    {"games", "games-*", "games"},
+    {"libraries",
+     "*-libs perl-core dev-perl dev-python dev-ruby dev-haskell dev-java dev-php dev-lua dev-ml dev-go dev-gap "
+     "dev-ada dev-dotnet dev-erlang dev-scheme dev-lisp dev-tcltk dev-tex dev-texlive dev-cpp dev-qt "
+     "kde-frameworks gnustep-* app-emacs app-xemacs app-vim www-apache www-nginx llvm-runtimes",
+     "libs libdevel oldlibs introspection perl python ruby rust haskell java javascript php ocaml lisp golang "
+     "cli-mono gnu-r gnustep zope"},
+    {"internet",
+     "www-client www-plugins net-im net-irc net-news net-nntp net-p2p net-ftp net-voip net-mail mail-client",
+     "web net mail news comm"},
+    {"multimedia", "media-sound media-video media-tv media-radio media-plugins app-cdr", "sound video"},
+    {"graphics", "media-gfx", "graphics"},
+    {"office", "app-office app-officeext app-text app-dicts app-doc app-pda", "text doc tex"},
+    {"development",
+     "app-editors dev-* llvm-core sys-devel", "devel editors vcs debug database interpreters embedded"},
+    {"science", "sci-*", "science math education electronics hamradio"},
+    {"desktop",
+     "kde-* gnome-* xfce-* lxqt-* lxde-* mate-* x11-* gui-* media-fonts",
+     "kde gnome xfce x11 fonts localization"},
+    {"network", "net-* www-* mail-*", "httpd"},
+    {"system", "sys-* app-*", "admin shells utils kernel otherosfs"},
+    {"other", "", ""},
+};
+#define CATEGORY_COUNT (sizeof(CATEGORIES) / sizeof(CATEGORIES[0]))
+
+static int matchesWord(const char* patterns, const char* text) {
+    char pattern[64];
+    while (*(patterns += strspn(patterns, " "))) {
+        size_t length = strcspn(patterns, " ");
+        snprintf(pattern, sizeof(pattern), "%.*s", (int)length, patterns);
+        if (fnmatch(pattern, text, 0) == 0) return 1;
+        patterns += length;
+    }
+    return 0;
+}
+
+// For the name of a Gentoo package
+static const char* gentooCategory(const char* package) {
+    char category[128];
+    snprintf(category, sizeof(category), "%.*s", (int)strcspn(package, "/"), package);
+    size_t i = 0;
+    while (i + 1 < CATEGORY_COUNT && !matchesWord(CATEGORIES[i].gentoo, category)) i++;
+    return CATEGORIES[i].name;
+}
+
+// For a section like "games" or "non-free/games"
+static const char* debianCategory(const char* section) {
+    const char* slash = strrchr(section, '/');
+    size_t i = 0;
+    while (i + 1 < CATEGORY_COUNT && !matchesWord(CATEGORIES[i].debian, slash ? slash + 1 : section)) i++;
+    return CATEGORIES[i].name;
+}
+
+static const Category* findCategory(const char* name) {
+    for (size_t i = 0; i < CATEGORY_COUNT; i++) {
+        if (strcmp(CATEGORIES[i].name, name) == 0) return &CATEGORIES[i];
+    }
+    fprintf(stderr, "Error: Unknown category '%s'. 'altpkg category' lists them.\n", name);
+    return NULL;
+}
+
+static int printCategories(int json) {
+    for (size_t i = 0; i < CATEGORY_COUNT; i++) {
+        printf(json ? "%s\"%s\"%s" : "%s%s%s", !json ? "" : i == 0 ? "[" : ", ", CATEGORIES[i].name,
+               !json ? "\n" : i + 1 == CATEGORY_COUNT ? "]\n" : "");
+    }
+    return 0;
+}
+
 /* ---------- JSON output ---------- */
 
 // Strings are NULL if unknown and point into the buffers of the list
@@ -567,6 +649,7 @@ typedef struct {
     const char* repository;
     const char* homepage;
     const char* description;
+    const char* category;  // one of CATEGORIES
     int held;            // there is a newer version, but 'upgrade' skips it
     const char* heldBy;  // packages that need the old one, separated by spaces
 } Package;
@@ -688,6 +771,8 @@ static void parseBlocks(PackageList* list, char* text, int wrapped) {
         } else if (strncmp(line, "Description", 11) == 0 && strcmp(line, "Description-md5") != 0) {
             block.description = description = value;
             inDescription = 1;
+        } else if (strcmp(line, "Section") == 0) {
+            block.category = debianCategory(value);
         }
     }
 }
@@ -766,6 +851,7 @@ static int printJson(PackageList* list, int result) {
         printJsonField("repository", package->repository);
         printJsonField("homepage", package->homepage);
         printJsonField("description", package->description);
+        if (package->category) printJsonField("category", package->category);
         if (package->held) {
             printf(", \"held\": true, \"held_by\": ");
             printJsonWords(package->heldBy ? package->heldBy : "");
@@ -780,6 +866,25 @@ static int printJson(PackageList* list, int result) {
     }
     freePackages(list);
     return result;
+}
+
+// The packages of one category, for people or as JSON. Frees the list.
+static int printCategory(PackageList* list, const char* name, int json, int result) {
+    size_t kept = 0;
+    for (size_t i = 0; i < list->count; i++) {
+        const char* category = list->items[i].category;
+        if (category && strcmp(category, name) == 0) list->items[kept++] = list->items[i];
+    }
+    list->count = kept;
+    if (json) return printJson(list, result);
+    for (size_t i = 0; i < kept; i++) {
+        const Package* package = &list->items[i];
+        printf("%s%s - %s\n", package->name, package->installed && *package->installed ? " [installed]" : "",
+               package->description ? package->description : "");
+    }
+    if (kept == 0) printf("No matches found\n");
+    freePackages(list);
+    return kept > 0 ? 0 : result != 0 ? result : 1;
 }
 
 /* ---------- cleaning ---------- */
@@ -1592,7 +1697,25 @@ static void keepPlannedUpdates(PackageList* list, const Options* opts, int talk)
 }
 
 // search, info and list as JSON
+// Make a regular expression for eix. Returns 0 if it is for everything that is not in
+// the category, which is the last one.
+static int categoryPattern(const Category* category, char* pattern, size_t size) {
+    int last = category == &CATEGORIES[CATEGORY_COUNT - 1];
+    size_t used = (size_t)snprintf(pattern, size, "^(");
+    for (const Category* c = last ? CATEGORIES : category; c <= category; c++) {
+        for (const char* p = c->gentoo; *p && used + 8 < size; p++) {
+            if (p == c->gentoo && used > 2) pattern[used++] = '|';
+            if (*p == '*') pattern[used++] = '.';
+            pattern[used++] = *p == ' ' ? '|' : *p;
+        }
+    }
+    snprintf(pattern + used, size - used, ")$");
+    return !last;
+}
+
 static int gentooJson(CommandId id, const Options* opts) {
+    const Category* category = id == CMD_CATEGORY ? findCategory(opts->names.items[0]) : NULL;
+    if (id == CMD_CATEGORY && !category) return 1;
     if (requireTool("eix", "app-portage/eix") != 0) return 1;
 
     // eix takes the formats of versions from variables
@@ -1617,7 +1740,17 @@ static int gentooJson(CommandId id, const Options* opts) {
     }
     if (id == CMD_INFO) addArg(&args, "-e");
     addEixFilters(&args, opts);
-    addAll(&args, &opts->names);
+    char pattern[2048];
+    if (category) {
+        // More than the category if an earlier one has some of them: printCategory
+        // drops those
+        if (!categoryPattern(category, pattern, sizeof(pattern))) addArg(&args, "--not");
+        addArg(&args, "--category");
+        addArg(&args, "--regex");
+        addArg(&args, pattern);
+    } else {
+        addAll(&args, &opts->names);
+    }
 
     PackageList list = {0}, binaries = {0};
     int result;
@@ -1632,6 +1765,7 @@ static int gentooJson(CommandId id, const Options* opts) {
         char* homepages = nextField(&line, '\t');
         package->homepage = orNull(nextField(&homepages, ' '));
         package->description = orNull(line);
+        package->category = gentooCategory(package->name);
 
         package->installedFrom = gentooInstalledFrom(package->name, package->installed);
         if (package->available) {
@@ -1642,6 +1776,7 @@ static int gentooJson(CommandId id, const Options* opts) {
     }
     freePackages(&binaries);
     if (opts->upgradable) keepPlannedUpdates(&list, opts, 0);
+    if (category) return printCategory(&list, category->name, opts->json, checkEix(result));
     return printJson(&list, checkEix(result));
 }
 
@@ -1883,6 +2018,179 @@ done:
     return result;
 }
 
+/* ---------- Gentoo news ---------- */
+
+static const char* const NEWS_DIRECTORY = "/var/lib/gentoo/news";
+
+typedef struct {
+    const char* name;
+    const char* repository;
+    int unread;
+} NewsItem;
+
+static int compareNews(const void* a, const void* b) {
+    return strcmp(((const NewsItem*)b)->name, ((const NewsItem*)a)->name);  // newest first
+}
+
+// Read a text file, at most 1 MiB. The caller frees the result, NULL if it cannot be read.
+static char* readText(const char* path) {
+    const size_t size = 1 << 20;
+    FILE* file = fopen(path, "r");
+    char* text = file ? malloc(size + 1) : NULL;
+    if (text) text[fread(text, 1, size, file)] = '\0';
+    if (file) fclose(file);
+    return text;
+}
+
+// The text of a news item in the language of the user, or in English
+static char* readNews(const char* directory, const char* name) {
+    const char* language = getenv("LC_ALL");
+    if (!language || !*language) language = getenv("LANG");
+    if (!language) language = "";
+    int longer = (int)strcspn(language, ".@"), shorter = (int)strcspn(language, "_.@");
+    const struct { const char* text; int length; } tries[] = {{language, longer}, {language, shorter}, {"en", 2}};
+    for (size_t i = 0; i < 3; i++) {
+        char file[4096], path[8192];
+        int length = snprintf(file, sizeof(file), "%s/metadata/news/%s/%s.%.*s.txt", directory, name, name,
+                              tries[i].length, tries[i].text);
+        if (memchr(tries[i].text, '/', (size_t)tries[i].length) || length >= (int)sizeof(file)) continue;
+        if (!systemPath(path, sizeof(path), file)) continue;
+        char* text = readText(path);
+        if (text) return text;
+    }
+    return NULL;
+}
+
+// Directory of a repository in the output of 'portageq repositories_configuration',
+// cut to one string per line. NULL if it is not there.
+static const char* repositoryDirectory(const Args* lines, const char* name) {
+    int found = 0;
+    for (size_t i = 0; i < lines->count; i++) {
+        const char* line = lines->items[i];
+        size_t length = strlen(name);
+        if (line[0] == '[') found = strncmp(line + 1, name, length) == 0 && strcmp(line + 1 + length, "]") == 0;
+        if (found && strncmp(line, "location = ", 11) == 0) return line + 11;
+    }
+    return NULL;
+}
+
+static void printNews(const NewsItem* item, char* text, int first) {
+    const char *title = NULL, *author = NULL, *date = NULL;
+    for (char* line; (line = nextField(&text, '\n')) && *line;) {
+        char* value = strchr(line, ':');
+        if (!value) continue;
+        *value++ = '\0';
+        value += strspn(value, " \t");
+        if (strcmp(line, "Title") == 0 && !title) title = value;
+        if (strcmp(line, "Author") == 0 && !author) author = value;
+        if (strcmp(line, "Posted") == 0 && !date) date = value;
+    }
+    printf("%s\n  {\"id\": ", first ? "" : ",");
+    printJsonString(item->name, strlen(item->name));
+    printJsonField("repository", item->repository);
+    printf(", \"unread\": %s", item->unread ? "true" : "false");
+    printJsonField("title", title ? title : item->name);
+    printJsonField("author", author);
+    printJsonField("date", date);
+    printJsonField("text", text ? text : "");
+    printf("}");
+}
+
+// Portage decides after a sync which news matter on this system, and keeps their names
+// in news-<repository>.unread. eselect moves them to news-<repository>.read.
+static int newsJson(void) {
+    char directory[4096], path[8192];
+    if (!systemPath(directory, sizeof(directory), NEWS_DIRECTORY)) return 1;
+    NewsItem* items = NULL;
+    size_t count = 0;
+    Args buffers = {0}, lines = {0};
+    DIR* dir = opendir(directory);
+    for (struct dirent* entry; dir && (entry = readdir(dir));) {
+        char* end = strrchr(entry->d_name, '.');
+        if (strncmp(entry->d_name, "news-", 5) != 0 || !end) continue;
+        int unread = strcmp(end, ".unread") == 0;
+        if (!unread && strcmp(end, ".read") != 0) continue;
+        snprintf(path, sizeof(path), "%s/%s", directory, entry->d_name);
+        char *text = readText(path), *repository = strdup(entry->d_name + 5);
+        if (!text || !repository) {
+            free(text);
+            free(repository);
+            continue;
+        }
+        *strrchr(repository, '.') = '\0';
+        addArg(&buffers, text);
+        addArg(&buffers, repository);
+        for (char* line; (line = nextField(&text, '\n'));) {
+            if (!*line || strchr(line, '/')) continue;
+            NewsItem* bigger = realloc(items, (count + 1) * sizeof(*items));
+            if (!bigger) break;
+            items = bigger;
+            items[count++] = (NewsItem){line, repository, unread};
+        }
+    }
+    if (dir) closedir(dir);
+
+    int result = 1, printed = 0;
+    if (count > 0) {
+        char* text;
+        if (captureAll(ARGS("portageq", "repositories_configuration", "/"), 1, &text) != 0) {
+            fprintf(stderr, "Error: Cannot read the list of repositories.\n");
+        }
+        addArg(&buffers, text);
+        for (char* line; (line = nextField(&text, '\n'));) addArg(&lines, line);
+        qsort(items, count, sizeof(*items), compareNews);
+    }
+    printf("[");
+    for (size_t i = 0; i < count; i++) {
+        const char* repository = repositoryDirectory(&lines, items[i].repository);
+        char* text = repository ? readNews(repository, items[i].name) : NULL;
+        if (!text) continue;  // deleted, as it is too old
+        printNews(&items[i], text, printed++ == 0);
+        free(text);
+        result = 0;
+    }
+    printf("%s]\n", printed > 0 ? "\n" : "");
+    for (size_t i = 0; i < buffers.count; i++) free((char*)buffers.items[i]);
+    freeArgs(&buffers);
+    freeArgs(&lines);
+    free(items);
+    return result;
+}
+
+static int newsCommand(char** argv) {
+    const char* action = argv[0] && argv[0][0] != '-' ? *argv++ : "list";
+    int list = strcmp(action, "list") == 0, mark = strcmp(action, "mark") == 0;
+    if (!list && !mark && strcmp(action, "read") != 0) {
+        fprintf(stderr, "Error: Unknown news command '%s'. Use 'help' for usage information.\n", action);
+        return 1;
+    }
+    Options opts = {0};
+    int result = parseOptions(&opts, "news", list ? "j" : "", "", 0, argv);
+    if (result == 0 && list && opts.names.count > 0) {
+        fprintf(stderr, "Error: Unexpected argument '%s' for 'news list'.\n", opts.names.items[0]);
+        result = 1;
+    }
+    if (result == 0 && list && opts.json) {
+        result = newsJson();
+    } else if (result == 0 && requireTool("eselect", "app-admin/eselect") != 0) {
+        result = 1;
+    } else if (result == 0 && list) {
+        result = run(ARGS("eselect", "news", "list"));
+    } else if (result == 0) {
+        Args args = ARGS("eselect", "news", "read");
+        if (mark) addArg(&args, "--quiet");
+        if (opts.names.count == 0) addArg(&args, "new");
+        addAll(&args, &opts.names);
+        // Both change the lists, which members of the group portage may do
+        char path[4096];
+        int allowed = systemPath(path, sizeof(path), NEWS_DIRECTORY) && access(path, W_OK) == 0;
+        result = report("eselect news", allowed ? run(args) : runRoot(args));
+    }
+    freeArgs(&opts.names);
+    freeArgs(&opts.extra);
+    return result;
+}
+
 /* ---------- Debian and Arch ---------- */
 
 // Put text between prefix and suffix, escaping regex characters if asked to.
@@ -1965,7 +2273,7 @@ static int debianSearch(const Options* opts) {
 // Installed packages, all or only those that match a shell pattern
 static int debianInstalled(PackageList* list, const char* pattern) {
     Args args = ARGS("dpkg-query", "-W", "-f",
-                     "${db:Status-Status}\\t${Package}\\t${Version}\\t${Homepage}\\t"
+                     "${db:Status-Status}\\t${Package}\\t${Version}\\t${Homepage}\\t${Section}\\t"
                      "${binary:Summary}\\n");
     if (pattern) addArg(&args, pattern);
     int result;
@@ -1979,6 +2287,8 @@ static int debianInstalled(PackageList* list, const char* pattern) {
         Package* package = addPackage(list, name);
         package->installed = version;
         package->homepage = orNull(nextField(&line, '\t'));
+        const char* section = orNull(nextField(&line, '\t'));
+        if (section) package->category = debianCategory(section);
         package->description = orNull(line);
     }
     return result;
@@ -2015,6 +2325,24 @@ static int debianAvailable(PackageList* list, const Args* names) {
         if (code != 0) result = code;
     }
     freeArgs(&rest);
+    return result;
+}
+
+static int debianCategoryCommand(const Options* opts) {
+    const Category* category = findCategory(opts->names.items[0]);
+    if (!category) return 1;
+    PackageList list = {0}, installed = {0};
+    int result;
+    parseBlocks(&list, captureFor(&list, ARGS("apt-cache", "dumpavail"), &result), 0);
+    debianInstalled(&installed, NULL);
+    sortPackages(&list);
+    sortPackages(&installed);
+    for (size_t i = 0; i < list.count; i++) {
+        const Package* found = findPackage(&installed, list.items[i].name);
+        if (found) list.items[i].installed = found->installed;
+    }
+    result = printCategory(&list, category->name, opts->json, result);
+    freePackages(&installed);
     return result;
 }
 
@@ -2110,6 +2438,7 @@ static int runDebian(CommandId id, const Options* opts) {
         fprintf(stderr, "Error: 'config' is not supported on Debian.\n");
         return 1;
     }
+    if (id == CMD_CATEGORY) return debianCategoryCommand(opts);
     if (opts->json) return debianJson(id, opts);
     switch (id) {
         case CMD_INSTALL: return report("Install", runApt(ARGS("apt", "install"), opts));
@@ -2129,6 +2458,7 @@ static int runDebian(CommandId id, const Options* opts) {
         case CMD_FILES:   return runNames(ARGS("dpkg", "-L"), opts);
         case CMD_DEPENDS: return runNames(ARGS("apt-cache", "rdepends", "--installed"), opts);
         case CMD_CLEAN:   return cleanWith(debianClean, opts);
+        case CMD_CATEGORY:
         case CMD_CONFIG:  break;
         case CMD_OWNER:
             for (size_t i = 0; i < opts->names.count; i++) {
@@ -2475,6 +2805,7 @@ static int runArch(CommandId id, const Options* opts) {
             if (requireTool("paccache", "pacman-contrib") != 0) return 1;
             return cleanWith(archClean, opts);
         case CMD_CONFIG:  return archConfig(opts);
+        case CMD_CATEGORY: break;
     }
     return 1;
 }
@@ -2655,6 +2986,8 @@ static void printHelp(void) {
         "                         are no longer needed; shows them and asks first\n"
         "  config                 Review new versions of configuration files (-p: only list\n"
         "                         them), with dispatch-conf on Gentoo and pacdiff on Arch\n"
+        "  category [name]        List the packages of a category like games, without a name\n"
+        "                         the categories (Gentoo and Debian)\n"
         "  settings               List the settings, which are in /etc/altpkg (-j: as JSON)\n"
         "  settings set <name>=<value>...\n"
         "                         Change settings\n"
@@ -2672,7 +3005,7 @@ static void printHelp(void) {
         "  -u, --upgradable       Only packages with a newer version (list)\n"
         "  -a, --all              With -u: also newer versions that are held back (list)\n"
         "  -j, --json             Print JSON for other programs (search, info, list,\n"
-        "                         config, overlay list)\n"
+        "                         config, category, news, overlay list)\n"
         "  --                     Pass everything after it to the package manager\n"
         "\n"
         "Gentoo only:\n"
@@ -2681,6 +3014,10 @@ static void printHelp(void) {
         "  -s, --source           Always build from source (install, upgrade)\n"
         "  -k, --kernels          Also delete old kernels, keep the newest two (clean)\n"
         "  -K, --no-kernels       Keep them, even if the settings say otherwise (clean)\n"
+        "  news                   List the news of Gentoo\n"
+        "  news read [all|item]...\n"
+        "                         Show the unread (or other) news and mark them as read\n"
+        "  news mark [item]...    Only mark them as read\n"
         "  overlay list [-a]      List enabled (-a: all available) overlays\n"
         "  overlay enable <name>...\n"
         "                         Enable and sync overlays from the official list\n"
@@ -2722,11 +3059,12 @@ static const Command COMMANDS[] = {
     {"depends", CMD_DEPENDS, 1, ANY, 0, "", ""},
     {"clean", CMD_CLEAN, 0, 0, 0, "kKpy", "py"},
     {"config", CMD_CONFIG, 0, 0, 0, "pj", "pj"},
+    {"category", CMD_CATEGORY, 0, 1, 0, "j", "j"},
 };
 
 static int runGentoo(CommandId id, const Options* opts) {
     if (id == CMD_CONFIG) return gentooConfig(opts);
-    if (opts->json) return gentooJson(id, opts);
+    if (opts->json || id == CMD_CATEGORY) return gentooJson(id, opts);
     switch (id) {
         case CMD_INSTALL: return gentooInstall(opts);
         case CMD_REMOVE:  return report("Remove", gentooDepclean(opts, &opts->names));
@@ -2740,7 +3078,8 @@ static int runGentoo(CommandId id, const Options* opts) {
         case CMD_OWNER:   return runEquery("belongs", &opts->names);
         case CMD_DEPENDS: return runEquery("depends", &opts->names);
         case CMD_CLEAN:   return gentooCleanCommand(opts);
-        case CMD_CONFIG:  break;
+        case CMD_CONFIG:
+        case CMD_CATEGORY: break;
     }
     return 1;
 }
@@ -2771,7 +3110,12 @@ static int runCommand(const Command* command, Distro distro, char** argv) {
         fprintf(stderr, "Error: '-a' only works together with '-u'.\n");
         result = 1;
     }
-    if (result == 0) {
+    if (result == 0 && command->id == CMD_CATEGORY && distro == DISTRO_ARCH) {
+        fprintf(stderr, "Error: '%s' is not supported on Arch: pacman knows no categories.\n", command->name);
+        result = 1;
+    } else if (result == 0 && command->id == CMD_CATEGORY && opts.names.count == 0) {
+        result = printCategories(opts.json);
+    } else if (result == 0) {
         switch (distro) {
             case DISTRO_GENTOO:  result = runGentoo(command->id, &opts); break;
             case DISTRO_DEBIAN:  result = runDebian(command->id, &opts); break;
@@ -2815,8 +3159,9 @@ int main(int argc, char* argv[]) {
         return 0;
     }
 
-    if (strcmp(cmd, "overlay") == 0) {
-        if (distro == DISTRO_GENTOO) return gentooOverlay(argv + 2);
+    int news = strcmp(cmd, "news") == 0;
+    if (news || strcmp(cmd, "overlay") == 0) {
+        if (distro == DISTRO_GENTOO) return news ? newsCommand(argv + 2) : gentooOverlay(argv + 2);
         fprintf(stderr, "Error: '%s' is only supported on Gentoo.\n", cmd);
         return 1;
     }

@@ -42,6 +42,8 @@ case "$name $*" in
         [ -z "$PLANS" ] || echo x >> "$PLANS"
         printf '%s\n' "These are the packages that would be merged, in order:"
         printf '%s\n' "$HOLD" >&2; exit 0 ;;
+    "portageq repositories_configuration /") [ -z "$NO_REPOS" ] || exit 1
+        printf '[DEFAULT]\nmain-repo = gentoo\n\n[gentoo]\nauto-sync = yes\nlocation = /repos/gentoo\n\n[x]\nlocation = /repos/x\n'; exit 0 ;;
     "portageq envvar CONFIG_PROTECT") printf '%s\n' "${PROTECT-/etc /usr/share/nope}"; exit 0 ;;
     "find "*._cfg*) exec "$(PATH=/usr/bin:/bin command -v find)" "$@" ;;
     "pacdiff --output") printf '/etc/b.conf.pacnew\n/etc/a.pacsave\n'; exit 0 ;;
@@ -61,15 +63,18 @@ for arg in "$@"; do line="$line [$arg]"; done
 [ /dev/stderr -ef /dev/null ] || [ "$name$JSON" = find1 ] || printf '%s\n' "$ROOT$line" >> "$log"
 if [ -n "$JSON" ] && [ "$name" != "$FAIL" ]; then
     case "$name $*" in
+        "eix "*" --category --regex "*)
+            printf 'games-fps/quake\t1 \t2\tgentoo\t\tA shooter\ngames-rpg/x\t\t2\tgentoo\t\tA game\n'
+            printf 'dev-qt/qtbase\t\t6\tgentoo\t\tThe Qt\nodd/x\t\t1\tmine\t\tOdd\n' ;;
         "find "*) echo "$ALTPKG_ROOT/var/cache/edb/binhost/e.org/x/Packages" ;;
         eix\ *)
             printf 'a/b\t1 2 \t2\tgentoo\thttps://a https://b\tSay "hi" \\ \303\263 \377\n'
             printf 'a/c\t\t\t\t\t\n' ;;
         "dpkg-query "*)
-            printf 'installed\tab\t1.0\thttps://ab\tShort ab\n'
-            printf 'installed\tab\t1.0\thttps://ab\tShort ab\n'
-            printf 'config-files\tgone\t1.0\t\tRemoved\n'
-            printf 'installed\tlocal\t3\t\tNot in apt\n' ;;
+            printf 'installed\tab\t1.0\thttps://ab\tnon-free/games\tShort ab\n'
+            printf 'installed\tab\t1.0\thttps://ab\tnon-free/games\tShort ab\n'
+            printf 'config-files\tgone\t1.0\t\t\tRemoved\n'
+            printf 'installed\tlocal\t3\t\t\tNot in apt\n' ;;
         "apt-cache search many")
             echo "zz - Long zz"
             i=0
@@ -79,7 +84,8 @@ if [ -n "$JSON" ] && [ "$name" != "$FAIL" ]; then
             echo "Package: other"; echo "Version: 1"; echo
             i=0
             while [ $i -lt 200 ]; do echo "Package: p$i"; echo "Version: $i"; echo; i=$((i + 1)); done
-            echo "Package: zz"; echo "Version: 9"; echo ;;
+            echo "Package: zz"; echo "Version: 9"; echo "Section: games"; echo
+            echo "Package: ab"; echo "Version: 1.1"; echo "Section: contrib/games"; echo "Description: The ab"; echo ;;
         "apt-cache show --no-all-versions local") echo "Package: local"; echo "Version: 3" ;;
         "apt-cache search "*) printf 'zz - Long zz\nab - Long ab\n' ;;
         "apt-cache show "*)
@@ -255,8 +261,8 @@ format='<category>/<name>\t<installedversions:ALTPKG_INSTALLED>\t<bestversion:AL
 eix="eix [--nocolor] [--pure-packages] [--format] [$format]"
 export JSON=1
 expect 0 "$eix [-I] [-e] [a]" search -ie --json a
-prints '  {"name": "a/b", "installed": ["1", "2"], "installed_from": "binary", "available": "2", "available_from": "binary", "repository": "gentoo", "homepage": "https://a", "description": "Say \"hi\" \\ ó \ufffd"},
-  {"name": "a/c", "installed": [], "installed_from": null, "available": null, "available_from": null, "repository": null, "homepage": null, "description": null}'
+prints '  {"name": "a/b", "installed": ["1", "2"], "installed_from": "binary", "available": "2", "available_from": "binary", "repository": "gentoo", "homepage": "https://a", "description": "Say \"hi\" \\ ó \ufffd", "category": "other"},
+  {"name": "a/c", "installed": [], "installed_from": null, "available": null, "available_from": null, "repository": null, "homepage": null, "description": null, "category": "other"}'
 expect 0 "$eix [-I]" list -j
 FEATURES_VAR= expect 0 "$eix [-e] [a]" info -j a
 says '"installed_from": "binary", "available": "2", "available_from": "source"'
@@ -302,8 +308,8 @@ other/one:0
     <other/one-2 required by (x/v-1:0/0::gentoo, installed) USE=""'
 export HOLD
 PLAN='[ebuild     U  ] a/b-2 [1]' expect 0 "$updates" list -jua
-says '"description": "Say \"hi\" \\ ó \ufffd"},'
-says '"description": null, "held": true, "held_by": ["x/y-3.1-r2", "x/w-1"]}'
+says '"description": "Say \"hi\" \\ ó \ufffd", "category": "other"},'
+says '"description": null, "category": "other", "held": true, "held_by": ["x/y-3.1-r2", "x/w-1"]}'
 PLAN='[ebuild     U  ] a/b-2 [1]' expect 0 "$updates" list -ju
 says_not "held"
 HOLD= expect 0 "$updates" list -jua
@@ -464,6 +470,71 @@ expect 1 "" overlay add x git
 expect 1 "" overlay nope
 NO_MODULE=1 expect 1 "" overlay list
 says "app-eselect/eselect-repository"
+
+# news
+expect 0 "eselect [news] [list]" news
+expect 0 "${R}eselect [news] [read] [new]" news read
+expect 0 "${R}eselect [news] [read] [all]" news read all
+expect 0 "${R}eselect [news] [read] [--quiet] [new]" news mark
+expect 0 "${R}eselect [news] [read] [--quiet] [2026-a] [2026-b]" news mark 2026-a 2026-b
+expect 1 "" news mark --raw
+expect 1 "" news list x
+expect 1 "" news nope
+expect 1 "" news --json
+prints_nothing() { count=$((count + 1)); [ "$(cat "$work/out")" = "[]" ] || { failed=$((failed + 1)); echo "FAIL: not an empty array"; cat "$work/out"; }; }
+prints_nothing
+lists=$work/root/var/lib/gentoo/news
+mkdir -p "$lists"
+printf '2026-02-02-new\n2026-03-03-gone\n../x\n' > "$lists/news-gentoo.unread"
+printf '2025-01-01-old\n' > "$lists/news-gentoo.read"
+printf '2025-01-01-old\n' > "$lists/news-gentoo.skip"
+printf '2026-01-01-other\n' > "$lists/news-x.unread"
+printf '2026-01-01-other\n' > "$lists/news-lost.unread"  # no longer enabled
+news() {  # <repository> <item> <language> <title>
+    mkdir -p "$work/root/repos/$1/metadata/news/$2"
+    printf 'Title: %s\nAuthor: Me <me@e.org>\nAuthor: You\nPosted: 2026-01-01\n\nSay "%s":\n\n  Title: no\n' "$4" "$3" \
+        > "$work/root/repos/$1/metadata/news/$2/$2.$3.txt"
+}
+news gentoo 2026-02-02-new en "New: one"
+news gentoo 2026-02-02-new pl "Nowy"
+news gentoo 2025-01-01-old en "Old"
+news x 2026-01-01-other en "Other"
+item() {  # <item> <repository> <unread> <title> <language>
+    printf '%s' "  {\"id\": \"$1\", \"repository\": \"$2\", \"unread\": $3, \"title\": \"$4\", \"author\": \"Me <me@e.org>\", \"date\": \"2026-01-01\", \"text\": \"Say \\\"$5\\\":\\u000a\\u000a  Title: no\\u000a\"}"
+}
+rest="$(item 2026-01-01-other x true Other en),$nl$(item 2025-01-01-old gentoo false Old en)"
+LC_ALL= LANG=C expect 0 "" news --json
+prints "$(item 2026-02-02-new gentoo true 'New: one' en),$nl$rest"
+LC_ALL= LANG=pl_PL.UTF-8 expect 0 "" news list -j
+prints "$(item 2026-02-02-new gentoo true Nowy pl),$nl$rest"
+LC_ALL= LANG=../../x expect 0 "" news -j
+NO_REPOS=1 expect 1 "" news -j
+says "Cannot read the list of repositories"
+# whoever may write there needs no sudo
+mkdir -p "$lists"
+expect 0 "eselect [news] [read] [--quiet] [new]" news mark
+rm -r "$work/root/var/lib/gentoo" "$work/root/repos"
+
+# categories
+expect 0 "" category
+says "multimedia"
+expect 0 "" category --json
+count=$((count + 1))
+[ "$(cat "$work/out")" = '["games", "libraries", "internet", "multimedia", "graphics", "office", "development", "science", "desktop", "network", "system", "other"]' ] \
+    || { failed=$((failed + 1)); echo "FAIL: names of categories"; cat "$work/out"; }
+JSON=1 expect 0 "$eix [--category] [--regex] [^(games-.*)\$]" category --json games
+says '"name": "games-fps/quake", "installed": ["1"]'
+says '"description": "A game", "category": "games"}'
+says_not "qtbase"
+JSON=1 expect 1 "$eix [--category] [--regex] [^(media-gfx)\$]" category graphics
+says "No matches found"
+count=$((count + 1))
+(cd "$work/cwd" && PATH=$work/bin JSON=1 exec "$altpkg" category other) > "$work/out" 2>&1
+grep -qF '[--not] [--category] [--regex] [^(games-.*|.*-libs|' "$log" && [ "$(cat "$work/out")" = "odd/x - Odd" ] \
+    || { failed=$((failed + 1)); echo "FAIL: category other"; cat "$log" "$work/out"; }
+expect 1 "" category nope
+says "Unknown category"
+expect 1 "" category games libraries
 
 # settings
 conf=$work/root/etc/altpkg/altpkg.conf gui=$work/root/etc/altpkg/gui/gui.conf
@@ -691,7 +762,7 @@ says "only supported on Gentoo"
 FAIL=apt FAIL_CODE=100 expect 100 "${R}apt [install] [a]" install a
 
 export JSON=1
-query='dpkg-query [-W] [-f] [${db:Status-Status}\t${Package}\t${Version}\t${Homepage}\t${binary:Summary}\n]'
+query='dpkg-query [-W] [-f] [${db:Status-Status}\t${Package}\t${Version}\t${Homepage}\t${Section}\t${binary:Summary}\n]'
 show="apt-cache [show] [--no-all-versions]"
 ab='"homepage": "https://ab", "description":'
 zz='  {"name": "zz", "installed": [], "installed_from": null, "available": "9", "available_from": null, "repository": null, "homepage": null, "description": "Long zz"}'
@@ -700,12 +771,16 @@ prints "$zz,
   {\"name\": \"ab\", \"installed\": [\"1.0\"], \"installed_from\": null, \"available\": \"1.1\", \"available_from\": null, \"repository\": null, $ab \"Long ab\"}"
 expect 0 "apt-cache [search] [--names-only] [^a\+\$]$nl$show [zz] [ab]$nl$query" search -je a+
 expect 0 "$query$nl$show [ab] [local]" list -j
-prints "  {\"name\": \"ab\", \"installed\": [\"1.0\"], \"installed_from\": null, \"available\": \"1.1\", \"available_from\": null, \"repository\": null, $ab \"Short ab\"},
+prints "  {\"name\": \"ab\", \"installed\": [\"1.0\"], \"installed_from\": null, \"available\": \"1.1\", \"available_from\": null, \"repository\": null, $ab \"Short ab\", \"category\": \"games\"},
   {\"name\": \"local\", \"installed\": [\"3\"], \"installed_from\": null, \"available\": null, \"available_from\": null, \"repository\": null, \"homepage\": null, \"description\": \"Not in apt\"}"
 expect 0 "$query$nl$show [ab] [local]" list -j --upgradable
-prints "  {\"name\": \"ab\", \"installed\": [\"1.0\"], \"installed_from\": null, \"available\": \"1.1\", \"available_from\": null, \"repository\": null, $ab \"Short ab\"}"
+prints "  {\"name\": \"ab\", \"installed\": [\"1.0\"], \"installed_from\": null, \"available\": \"1.1\", \"available_from\": null, \"repository\": null, $ab \"Short ab\", \"category\": \"games\"}"
 expect 0 "$query [*a*]$nl$show [ab] [local]" search -ij a
 expect 0 "$show [ab]$nl$query" info -j ab
+expect 0 "apt-cache [dumpavail]$nl$query" category games
+says "ab [installed] - The ab"
+says "zz - "
+expect 1 "apt-cache [dumpavail]$nl$query" category -j office
 expect 0 "apt-cache [search] [many]${nl}apt-cache [dumpavail]$nl$show [local]$nl$query" search -j many
 says '"name": "zz", "installed": [], "installed_from": null, "available": "9", "available_from": null'
 says '"name": "p199", "installed": [], "installed_from": null, "available": "199", "available_from": null'
@@ -789,6 +864,9 @@ expect 0 "pacman [-Qi] [--color] [never] [aur]${nl}pacman [-Sl]" info -j aur
 unset JSON
 cp "$work/stub" "$work/bin/yay"
 if [ -n "$R" ]; then
+    expect 1 "" category games
+    says "not supported on Arch"
+    expect 1 "" news
     expect 0 "yay [-S] [a]" install a
     mkdir -p "$work/root/etc/altpkg"
     echo "aur = no" > "$work/root/etc/altpkg/altpkg.conf"
