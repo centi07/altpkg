@@ -32,7 +32,8 @@ typedef enum {
 typedef enum {
     CMD_INSTALL, CMD_REMOVE, CMD_PURGE, CMD_UPDATE, CMD_UPGRADE, CMD_SEARCH,
     CMD_INFO, CMD_LIST, CMD_FILES, CMD_OWNER, CMD_DEPENDS,
-    CMD_CLEAN, CMD_CONFIG, CMD_CATEGORY, CMD_TESTING, CMD_USE
+    CMD_CLEAN, CMD_CONFIG, CMD_CATEGORY, CMD_TESTING, CMD_USE,
+    CMD_HISTORY
 } CommandId;
 
 // NULL-terminated argument vector for a child process
@@ -159,6 +160,8 @@ static const Setting SETTINGS[] = {
     {"gui.show_held", "yes no", 0, 0, "yes"},
     {"gui.config_reminder", "yes no", 0, 0, "yes"},
     {"gui.news_reminder", "yes no", 0, 0, "yes"},
+    {"gui.tray", "yes no", 0, 0, "no"},
+    {"gui.check_hours", NULL, 1, 168, "6"},
     {"gui.close_terminal", "yes no", 0, 0, "no"},
     {"gui.terminal_font_size", NULL, 0, 40, "0"},
     {"gui.language", "auto en pl", 0, 0, "auto"},
@@ -3322,6 +3325,292 @@ static int newsCommand(char** argv) {
     return result;
 }
 
+/* ---------- Gentoo history ---------- */
+
+// An installation or removal from emerge.log
+typedef struct {
+    char* name;
+    char* version;
+    char* replaced;      // the version it replaces, or NULL
+    const char* action;  // NULL while it is not finished
+    long long started;   // -1 if the log does not know
+    long long finished;
+    int binary;
+    int merging;  // it is being installed, so the old version goes away now
+} Event;
+
+typedef struct {
+    Event* items;
+    size_t count, capacity;
+} EventList;
+
+static void freeEvent(Event* event) {
+    free(event->name);
+    free(event->version);
+    free(event->replaced);
+}
+
+// Order of two versions of Gentoo: -1, 0 or 1
+static int compareVersions(const char* a, const char* b) {
+    static const char* const suffixes[] = {"_alpha", "_beta", "_pre", "_rc", "", "_p"};
+    while (*a || *b) {
+        const int digits = strchr("0123456789", *a) && *a && strchr("0123456789", *b) && *b;
+        if (digits) {
+            a += strspn(a, "0");
+            b += strspn(b, "0");
+            const size_t left = strspn(a, "0123456789"), right = strspn(b, "0123456789");
+            const int order = left != right ? (left < right ? -1 : 1) : strncmp(a, b, left);
+            if (order != 0) return order < 0 ? -1 : 1;
+            a += left;
+            b += right;
+        } else if (*a == '_' || *b == '_') {
+            int ranks[2] = {4, 4};
+            for (int i = 0; i < 6; i++) {
+                const size_t length = strlen(suffixes[i]);
+                // "_pre" also starts with "_p", but comes first
+                if (ranks[0] == 4 && length > 0 && strncmp(a, suffixes[i], length) == 0) ranks[0] = i;
+                if (ranks[1] == 4 && length > 0 && strncmp(b, suffixes[i], length) == 0) ranks[1] = i;
+            }
+            if (ranks[0] != ranks[1]) return ranks[0] < ranks[1] ? -1 : 1;
+            if (ranks[0] == 4) return strcmp(a, b) < 0 ? -1 : 1;  // not a version
+            a += strlen(suffixes[ranks[0]]);
+            b += strlen(suffixes[ranks[1]]);
+        } else if (*a == *b) {
+            a++;
+            b++;
+        } else if (*a == '-' || *b == '-') {  // the revision, which the other one does not have
+            return *a == '\0' || (*b != '\0' && *a == '-') ? -1 : 1;
+        } else {
+            return *a == '\0' || (*b != '\0' && *a < *b) ? -1 : 1;
+        }
+    }
+    return 0;
+}
+
+// Add the "category/name-version" at the start of the text. NULL if there is none.
+static Event* addEvent(EventList* list, const char* text, long long started) {
+    char* name = makeText("%.*s", (int)strcspn(text, " :)"), text);
+    const char* version = cutAtom(name);
+    if (!version || !isPackageName(name)) {
+        free(name);
+        return NULL;
+    }
+    if (list->count == list->capacity) {
+        list->capacity = list->capacity ? list->capacity * 2 : 256;
+        Event* bigger = realloc(list->items, list->capacity * sizeof(*bigger));
+        if (!bigger) {
+            fprintf(stderr, "Error: Out of memory.\n");
+            exit(1);
+        }
+        list->items = bigger;
+    }
+    Event* event = &list->items[list->count++];
+    *event = (Event){name, makeText("%s", version), NULL, NULL, started, -1, 0, 0};
+    return event;
+}
+
+static void dropEvent(EventList* list, Event* event) {
+    freeEvent(event);
+    const size_t index = (size_t)(event - list->items);
+    memmove(event, event + 1, (--list->count - index) * sizeof(*event));
+}
+
+// The package in the running installations. Without version: any that is being installed.
+static Event* findRunning(EventList* running, const Event* wanted, int version) {
+    for (size_t i = running->count; i-- > 0;) {
+        Event* event = &running->items[i];
+        if (strcmp(event->name, wanted->name) != 0) continue;
+        if (version ? strcmp(event->version, wanted->version) == 0 : event->merging) return event;
+    }
+    return NULL;
+}
+
+// Read the log of emerge. It has lines like these, mixed if several packages are built at once:
+//   1767280000:  >>> emerge (1 of 2) category/name-2 to /
+//   1767280001:  === (1 of 2) Merging Binary (category/name-2::/path)      only binary packages
+//   1767280009:  === (1 of 2) Merging (category/name-2::/path)             only if compiled
+//   1767280010:  >>> unmerge success: category/name-1
+//   1767280011:  ::: completed emerge (1 of 2) category/name-2 to /
+static void readHistory(EventList* done, char* text) {
+    EventList running = {0};
+    for (char* line; (line = nextField(&text, '\n'));) {
+        char* rest;
+        const long long when = strtoll(line, &rest, 10);
+        if (rest == line || *rest != ':') continue;
+        rest += 1 + strspn(rest + 1, " ");
+        const int start = strncmp(rest, ">>> emerge (", 12) == 0, end = strncmp(rest, "::: completed emerge (", 22) == 0;
+        const int step = strncmp(rest, "=== (", 5) == 0;
+        if (strncmp(rest, ">>> unmerge success: ", 21) == 0) {
+            Event* event = addEvent(done, rest + 21, -1);
+            if (!event) continue;
+            Event* by = findRunning(&running, event, 0);
+            if (by) {
+                free(by->replaced);
+                by->replaced = makeText("%s", event->version);
+                dropEvent(done, event);
+            } else {
+                event->finished = when;
+                event->action = "remove";
+            }
+            continue;
+        }
+        if ((!start && !end && !step) || !(rest = strstr(rest, ") "))) continue;
+        rest += 2;
+        int binary = 0;
+        if (step) {
+            binary = strncmp(rest, "Merging Binary (", 16) == 0;
+            if (!binary && strncmp(rest, "Merging (", 9) != 0) continue;
+            rest += binary ? 16 : 9;
+        }
+        EventList one = {0};
+        Event* event = addEvent(&one, rest, start ? when : -1);
+        Event* known = event ? findRunning(&running, event, 1) : NULL;
+        if (known && start) {  // that one has failed
+            dropEvent(&running, known);
+            known = NULL;
+        }
+        if (known && step) {
+            known->merging = 1;
+            known->binary |= binary;
+            if (binary) known->started = when;  // before that it was waiting for others
+        } else if (event && !step) {
+            Event* target = addEvent(start ? &running : done, rest, when);
+            if (end) {
+                target->started = known ? known->started : -1;
+                target->finished = when;
+                target->binary = known ? known->binary : 0;
+                target->replaced = known ? known->replaced : NULL;
+                const int order = target->replaced ? compareVersions(target->version, target->replaced) : 0;
+                target->action = !target->replaced ? "new" : order > 0 ? "update" : order < 0 ? "downgrade" : "reinstall";
+                if (known) {
+                    known->replaced = NULL;
+                    dropEvent(&running, known);
+                }
+            }
+        }
+        if (event) freeEvent(event);
+        free(one.items);
+    }
+    for (size_t i = 0; i < running.count; i++) freeEvent(&running.items[i]);
+    free(running.items);
+}
+
+// Store the log of emerge. Portage lets only root and its own group read it.
+static int readEmergeLog(char** text, int json) {
+    char path[4096], directory[4000];
+    *text = NULL;
+    if (!systemPath(path, sizeof(path), "/var/log/emerge.log")) return 1;
+    if (access(path, F_OK) != 0 && capture(ARGS("portageq", "envvar", "EMERGE_LOG_DIR"), directory, sizeof(directory)) == 0 &&
+        directory[0] == '/') {
+        directory[strcspn(directory, "\n")] = '\0';
+        snprintf(path, sizeof(path), "%s/emerge.log", directory);
+    }
+    if (access(path, R_OK) == 0) return captureAll(ARGS("cat", path), 0, text);
+    if (errno != EACCES) {
+        fprintf(stderr, "Error: Cannot read %s: %s\n", path, strerror(errno));
+        return 1;
+    }
+    if (json) {
+        fprintf(stderr, "Error: Only root and members of the group portage may read %s\n", path);
+        return 1;
+    }
+    return captureRoot(ARGS("cat", path), text);
+}
+
+static void printDuration(long long seconds) {
+    if (seconds >= 3600) {
+        printf("%lldh %lldm", seconds / 3600, seconds % 3600 / 60);
+    } else if (seconds >= 60) {
+        printf("%lldm %llds", seconds / 60, seconds % 60);
+    } else {
+        printf("%llds", seconds);
+    }
+}
+
+static void printEvent(const Event* event) {
+    char date[32] = "?";
+    const time_t when = (time_t)event->finished;
+    struct tm local;
+    if (localtime_r(&when, &local)) strftime(date, sizeof(date), "%Y-%m-%d %H:%M", &local);
+    printf("%s  %-9s  %s ", date, event->action, event->name);
+    if (event->replaced && strcmp(event->replaced, event->version) != 0) printf("%s -> ", event->replaced);
+    printf("%s", event->version);
+    if (strcmp(event->action, "remove") != 0 && event->started >= 0) {
+        printf("  (%s, ", event->binary ? "binary" : "source");
+        printDuration(event->finished - event->started);
+        printf(")");
+    }
+    printf("\n");
+}
+
+static void printEventJson(const Event* event, int first) {
+    const int removed = strcmp(event->action, "remove") == 0;
+    printf("%s\n  {\"name\": ", first ? "" : ",");
+    printJsonString(event->name, strlen(event->name));
+    printJsonField("version", event->version);
+    printJsonField("action", event->action);
+    printJsonField("replaced", event->replaced);
+    printJsonField("source", removed || event->started < 0 ? NULL : event->binary ? "binary" : "source");
+    printf(", \"time\": %lld, \"seconds\": ", event->finished);
+    if (removed || event->started < 0) {
+        printf("null}");
+    } else {
+        printf("%lld}", event->finished - event->started);
+    }
+}
+
+// history: what was installed and removed, and how long it took
+static int gentooHistory(const Options* opts) {
+    const size_t limit = 50;
+    char* text;
+    const char* wanted = opts->names.count > 0 ? opts->names.items[0] : NULL;
+    int result = readEmergeLog(&text, opts->json);
+    EventList list = {0};
+    if (result == 0) readHistory(&list, text);
+    free(text);
+
+    size_t kept = 0;
+    long long total = 0, builds = 0;
+    int same = 1;
+    for (size_t i = 0; i < list.count; i++) {
+        Event* event = &list.items[i];
+        event->finished = event->finished < event->started ? event->started : event->finished;  // the clock was changed
+        // With a category only this package, else every one with the text in its name
+        const int match = !wanted || (strchr(wanted, '/') ? strcmp(event->name, wanted) == 0
+                                                          : strstr(strchr(event->name, '/') + 1, wanted) != NULL);
+        if (!match) {
+            freeEvent(event);
+            continue;
+        }
+        if (strcmp(event->action, "remove") != 0 && event->started >= 0 && !event->binary) {
+            total += event->finished - event->started;
+            builds++;
+        }
+        list.items[kept++] = *event;
+        same &= strcmp(list.items[0].name, event->name) == 0;
+    }
+    list.count = kept;
+
+    const size_t first = opts->all || kept <= limit ? 0 : kept - limit;
+    if (opts->json) {  // the newest first
+        printf("[");
+        for (size_t i = kept; i-- > first;) printEventJson(&list.items[i], i == kept - 1);
+        printf("%s]\n", kept > 0 ? "\n" : "");
+    } else {
+        for (size_t i = first; i < kept; i++) printEvent(&list.items[i]);
+        if (result == 0 && kept == 0) printf("No matches found\n");
+        if (wanted && same && builds > 0) {
+            printf("\nCompiled %lld time%s, on average in ", builds, builds == 1 ? "" : "s");
+            printDuration(total / builds);
+            printf("\n");
+        }
+        if (first > 0) printf("\nThese are the newest %zu of %zu. All of them: altpkg history -a\n", limit, kept);
+    }
+    for (size_t i = 0; i < list.count; i++) freeEvent(&list.items[i]);
+    free(list.items);
+    return result != 0 ? result : kept > 0 ? 0 : 1;
+}
+
 /* ---------- Debian and Arch ---------- */
 
 // Put text between prefix and suffix, escaping regex characters if asked to.
@@ -3592,6 +3881,7 @@ static int runDebian(CommandId id, const Options* opts) {
         case CMD_CATEGORY:
         case CMD_TESTING:
         case CMD_USE:
+        case CMD_HISTORY:
         case CMD_CONFIG:  break;
         case CMD_OWNER:
             for (size_t i = 0; i < opts->names.count; i++) {
@@ -3940,6 +4230,7 @@ static int runArch(CommandId id, const Options* opts) {
         case CMD_CONFIG:  return archConfig(opts);
         case CMD_TESTING:
         case CMD_USE:
+        case CMD_HISTORY:
         case CMD_CATEGORY: break;
     }
     return 1;
@@ -4136,7 +4427,8 @@ static void printHelp(void) {
         "  -u, --upgradable       Only packages with a newer version (list)\n"
         "  -a, --all              With -u: also newer versions that are held back (list)\n"
         "  -j, --json             Print JSON for other programs (search, info, list,\n"
-        "                         config, category, news, testing, use, overlay list;\n"
+        "                         config, category, news, testing, use, history,\n"
+        "                         overlay list;\n"
         "                         install with -p on Gentoo)\n"
         "  --                     Pass everything after it to the package manager\n"
         "\n"
@@ -4161,6 +4453,8 @@ static void printHelp(void) {
         "  news read [all|item]...\n"
         "                         Show the unread (or other) news and mark them as read\n"
         "  news mark [item]...    Only mark them as read\n"
+        "  history [package]      Show what was installed and removed, and how long it took;\n"
+        "                         the newest 50, or everything with -a\n"
         "  overlay list [-a]      List enabled (-a: all available) overlays\n"
         "  overlay enable <name>...\n"
         "                         Enable and sync overlays from the official list\n"
@@ -4205,10 +4499,12 @@ static const Command COMMANDS[] = {
     {"category", CMD_CATEGORY, 0, 1, 0, "j", "j"},
     {"testing", CMD_TESTING, 1, ANY, 0, "bBspyj", "pyj"},
     {"use", CMD_USE, 1, ANY, 0, "bBspyj", "pyj"},
+    {"history", CMD_HISTORY, 0, 1, 0, "aj", "aj"},
 };
 
 static int runGentoo(CommandId id, const Options* opts) {
     if (id == CMD_CONFIG) return gentooConfig(opts);
+    if (id == CMD_HISTORY) return gentooHistory(opts);
     if (id == CMD_TESTING || id == CMD_USE) return gentooNeeds(opts, id == CMD_USE);
     if (opts->json && id == CMD_INSTALL) return printPlan(opts);
     if (opts->json || id == CMD_CATEGORY) return gentooJson(id, opts);
@@ -4228,6 +4524,7 @@ static int runGentoo(CommandId id, const Options* opts) {
         case CMD_CONFIG:
         case CMD_TESTING:
         case CMD_USE:
+        case CMD_HISTORY:
         case CMD_CATEGORY: break;
     }
     return 1;
@@ -4255,14 +4552,14 @@ static int runCommand(const Command* command, Distro distro, char** argv) {
     if (distro == DISTRO_GENTOO && command->id == CMD_CLEAN) {
         opts.kernels = opts.kernels > 0 || (opts.kernels == 0 && settingIs("clean_kernels", "yes"));
     }
-    if (result == 0 && opts.all && !opts.upgradable) {
+    if (result == 0 && opts.all && !opts.upgradable && command->id != CMD_HISTORY) {
         fprintf(stderr, "Error: '-a' only works together with '-u'.\n");
         result = 1;
     }
     if (result == 0 && command->id == CMD_CATEGORY && distro == DISTRO_ARCH) {
         fprintf(stderr, "Error: '%s' is not supported on Arch: pacman knows no categories.\n", command->name);
         result = 1;
-    } else if (result == 0 && (command->id == CMD_TESTING || command->id == CMD_USE) && distro != DISTRO_GENTOO) {
+    } else if (result == 0 && (command->id == CMD_TESTING || command->id == CMD_USE || command->id == CMD_HISTORY) && distro != DISTRO_GENTOO) {
         fprintf(stderr, "Error: '%s' is only supported on Gentoo.\n", command->name);
         result = 1;
     } else if (result == 0 && command->id == CMD_CATEGORY && opts.names.count == 0) {
@@ -4278,6 +4575,183 @@ static int runCommand(const Command* command, Distro distro, char** argv) {
     freeArgs(&opts.names);
     freeArgs(&opts.extra);
     return result;
+}
+
+/* ---------- completion ---------- */
+
+static void offer(const char* word, const char* start) {
+    if (strncmp(word, start, strlen(start)) == 0) printf("%s\n", word);
+}
+
+static void offerWords(const char* words, const char* start) {
+    while (*(words += strspn(words, " "))) {
+        char* word = makeText("%.*s", (int)strcspn(words, " "), words);
+        offer(word, start);
+        words += strlen(word);
+        free(word);
+    }
+}
+
+// Offer the packages below a directory with one directory for each category. Without a
+// slash in the text these are names without the category, and the categories.
+static void offerPackages(const char* directory, const char* start, int versions) {
+    const char* slash = strchr(start, '/');
+    DIR* top = opendir(directory);
+    for (struct dirent* entry; top && (entry = readdir(top));) {
+        const char* category = entry->d_name;
+        // Other directories of a repository, like metadata and licenses, have no dash
+        if (category[0] == '.' || (!strchr(category, '-') && strcmp(category, "virtual") != 0)) continue;
+        if (slash && (strlen(category) != (size_t)(slash - start) || strncmp(category, start, strlen(category)) != 0)) continue;
+        char* path = makeText("%s/%s", directory, category);
+        DIR* packages = opendir(path);
+        if (packages && !slash && *start && strncmp(category, start, strlen(start)) == 0) printf("%s/\n", category);
+        for (struct dirent* package; packages && (slash || *start) && (package = readdir(packages));) {
+            if (strchr("-.", package->d_name[0]) || strcmp(package->d_name, "metadata.xml") == 0 ||
+                strcmp(package->d_name, "Manifest") == 0) continue;
+            char* name = makeText("%s%s%s", slash ? category : "", slash ? "/" : "", package->d_name);
+            if (!versions || cutAtom(name)) offer(name, start);
+            free(name);
+        }
+        if (packages) closedir(packages);
+        free(path);
+    }
+    if (top) closedir(top);
+}
+
+static void offerInstalled(const char* start) {
+    char path[4096];
+    if (systemPath(path, sizeof(path), "/var/db/pkg")) offerPackages(path, start, 1);
+}
+
+// Everything in the repositories, or only the names of the repositories
+static void offerRepositories(const char* start, int packages) {
+    char directory[4096];
+    DIR* dir = systemPath(directory, sizeof(directory), "/var/db/repos") ? opendir(directory) : NULL;
+    for (struct dirent* entry; dir && (entry = readdir(dir));) {
+        if (entry->d_name[0] == '.') continue;
+        char* path = makeText("%s/%s", directory, entry->d_name);
+        if (packages) {
+            offerPackages(path, start, 0);
+        } else {
+            offer(entry->d_name, start);
+        }
+        free(path);
+    }
+    if (dir) closedir(dir);
+}
+
+static void offerEntries(PackageFile file, const char* start) {
+    char path[4096];
+    char* text = packageFilePath(file, path, sizeof(path)) ? readText(path) : NULL;
+    char *rest = text, *atom, *value;
+    while (nextEntry(&rest, &atom, &value)) offer(atom, start);
+    free(text);
+}
+
+static void offerSettings(const char* start) {
+    for (size_t i = 0; i < SETTING_COUNT; i++) {
+        const size_t length = strlen(SETTINGS[i].name);
+        if (strncmp(SETTINGS[i].name, start, length) != 0 || start[length] != '=') {
+            char* word = makeText("%s=", SETTINGS[i].name);
+            offer(word, start);
+            free(word);
+            continue;
+        }
+        for (const char* choice = SETTINGS[i].choices; choice && *(choice += strspn(choice, " "));) {
+            char* word = makeText("%s=%.*s", SETTINGS[i].name, (int)strcspn(choice, " "), choice);
+            offer(word, start);
+            free(word);
+            choice += strcspn(choice, " ");
+        }
+    }
+}
+
+// __complete <word>...: the files in completions/ call it with everything after "altpkg" up
+// to the cursor, the last one may be empty. Prints what the last word could become, also twice.
+static int completeCommand(int count, char** words) {
+    if (count < 1) return 1;
+    const char* word = words[count - 1];
+    const char* name = count > 1 ? words[0] : NULL;
+    const Distro distro = detectDistro();
+    const int gentoo = distro == DISTRO_GENTOO;
+    if (!name) {
+        for (size_t i = 0; i < sizeof(COMMANDS) / sizeof(COMMANDS[0]); i++) {
+            const CommandId id = COMMANDS[i].id;
+            if (!gentoo && (id == CMD_TESTING || id == CMD_USE || id == CMD_HISTORY)) continue;
+            if (distro == DISTRO_ARCH && id == CMD_CATEGORY) continue;
+            offer(COMMANDS[i].name, word);
+        }
+        if (gentoo) offerWords("news overlay", word);
+        offerWords("settings distro version help", word);
+        return 0;
+    }
+    for (int i = 1; i < count - 1; i++) {
+        if (strcmp(words[i], "--") == 0) return 0;  // for the package manager
+    }
+    const char* action = count > 2 ? words[1] : "";
+    if (strcmp(name, "settings") == 0) {
+        if (count == 2) offerWords("set --json", word);
+        if (strcmp(action, "set") == 0) offerSettings(word);
+        return 0;
+    }
+    if (gentoo && strcmp(name, "news") == 0) {
+        if (count == 2) offerWords("list read mark --json", word);
+        if (strcmp(action, "read") == 0) offerWords("all", word);
+        if (strcmp(action, "list") == 0) offerWords("--json", word);
+        return 0;
+    }
+    if (gentoo && strcmp(name, "overlay") == 0) {
+        const int drop = strcmp(action, "disable") == 0 || strcmp(action, "remove") == 0;
+        if (count == 2) offerWords("list enable add disable remove sync", word);
+        if (strcmp(action, "list") == 0) offerWords("--all --json", word);
+        if (drop && *word == '-') offerWords("--force", word);
+        if ((drop || strcmp(action, "sync") == 0) && *word != '-') offerRepositories(word, 0);
+        return 0;
+    }
+    const Command* command = NULL;
+    for (size_t i = 0; i < sizeof(COMMANDS) / sizeof(COMMANDS[0]); i++) {
+        if (strcmp(COMMANDS[i].name, name) == 0) command = &COMMANDS[i];
+    }
+    if (!command) return 0;
+    const int entries = command->id == CMD_TESTING || command->id == CMD_USE;
+    if (entries && !gentoo) return 0;
+    if (entries && strcmp(action, "list") == 0) {
+        offerWords("--json", word);
+        return 0;
+    }
+    if (entries && strcmp(action, "remove") == 0) {
+        offerEntries(command->id == CMD_USE ? FILE_USE : FILE_KEYWORDS, word);
+        return 0;
+    }
+    if (*word == '-') {
+        const char* allowed = gentoo ? command->gentoo : command->others;
+        for (size_t i = 0; i < sizeof(OPTION_NAMES) / sizeof(OPTION_NAMES[0]); i++) {
+            if (!strchr(allowed, OPTION_NAMES[i].letter)) continue;
+            char* option = makeText("--%s", OPTION_NAMES[i].name);
+            offer(option, word);
+            free(option);
+        }
+        return 0;
+    }
+    if (entries && count == 2) offerWords("list remove", word);
+    switch (command->id) {
+        case CMD_INSTALL:
+        case CMD_SEARCH:
+        case CMD_INFO:
+        case CMD_TESTING:
+        case CMD_USE: offerRepositories(word, 1); break;
+        case CMD_REMOVE:
+        case CMD_PURGE:
+        case CMD_UPGRADE:
+        case CMD_FILES:
+        case CMD_DEPENDS:
+        case CMD_HISTORY: offerInstalled(word); break;
+        case CMD_CATEGORY:
+            for (size_t i = 0; distro != DISTRO_ARCH && i < CATEGORY_COUNT; i++) offer(CATEGORIES[i].name, word);
+            break;
+        default: break;
+    }
+    return 0;
 }
 
 int main(int argc, char* argv[]) {
@@ -4296,6 +4770,8 @@ int main(int argc, char* argv[]) {
         printf("altpkg %s\n", VERSION);
         return 0;
     }
+
+    if (strcmp(cmd, "__complete") == 0) return completeCommand(argc - 2, argv + 2);
 
     loadSettings();
     if (strcmp(cmd, "settings") == 0) return settingsCommand(argv + 2);

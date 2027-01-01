@@ -1,0 +1,263 @@
+.TH ALTPKG 1 2027-01-01 "altpkg" "User Commands"
+.SH NAME
+altpkg \- one set of package manager commands for Gentoo, Debian and Arch Linux
+.SH SYNOPSIS
+.B altpkg
+.I command
+.RI [ options ]
+.RI [ arguments ]
+.RB [ \-\-
+.IR "package manager options" ]
+.SH DESCRIPTION
+.B altpkg
+runs the package manager that the system already has:
+.BR emerge (1)
+on Gentoo,
+.BR apt (8)
+on Debian and Ubuntu, and
+.BR pacman (8)
+on Arch Linux.
+It calls
+.BR sudo (8)
+or
+.BR doas (1)
+itself when a command needs root.
+.SH COMMANDS
+.TP
+.BI install " package" ...
+Install packages.
+.TP
+.BI remove " package" ...
+Remove packages.
+On Gentoo those that others still need stay.
+.TP
+.BR purge " [\fIpackage\fR...]"
+Remove packages, their configuration and unneeded dependencies; without a package only the
+unneeded dependencies.
+.TP
+.B update
+Download new package lists.
+.TP
+.BR upgrade " [\fIpackage\fR...]"
+Update all installed packages, or only the given ones.
+.TP
+.BI search " pattern"
+Search for a package.
+.TP
+.BI info " package"
+Show details of a package.
+.TP
+.B list
+List installed packages.
+.TP
+.BI files " package" ...
+List the files of an installed package.
+.TP
+.BI owner " file" ...
+Find the package that owns a file.
+.TP
+.BI depends " package" ...
+List installed packages that depend on a package.
+.TP
+.B clean
+Delete downloaded packages, sources and build files that are no longer needed.
+Shows them and asks first.
+.TP
+.B config
+Review new versions of configuration files, with
+.BR dispatch\-conf (1)
+on Gentoo and
+.BR pacdiff (8)
+on Arch.
+.TP
+.BR category " [\fIname\fR]"
+List the packages of a category like games, without a name the categories.
+Not on Arch.
+.TP
+.B settings
+List the settings.
+.TP
+.BI "settings set" " name" = value\fR...
+Change settings.
+.TP
+.B distro
+Print
+.BR gentoo ,
+.B debian
+or
+.BR arch .
+.TP
+.B version
+Print the version of altpkg.
+.TP
+.B help
+Print a short help text.
+.SS Only on Gentoo
+.TP
+.BI testing " package" ...
+Accept versions of the testing branch for these packages and what they need, in
+.IR package.accept_keywords .
+Shows the list and asks first.
+.TP
+.B testing list
+List what is accepted there.
+.TP
+.BI "testing remove" " package" ...
+No longer accept them.
+Uninstalls nothing.
+.TP
+.BI use " package" ...
+Set the USE flags that these packages and their dependencies need, in
+.IR package.use ,
+and accept testing versions if they are needed.
+Shows what is installed again and asks first.
+.TP
+.B use list
+List what is set there.
+.TP
+.BI "use remove" " package" ...
+Remove all entries of these packages there.
+.TP
+.BR history " [\fIpackage\fR]"
+Show what was installed and removed, and how long it took, from the log of emerge.
+The newest entries are at the end.
+A package is a part of a name, or exactly one as
+.IR category / name .
+.TP
+.BR "news " [ list ]
+List the news of Gentoo.
+.TP
+.BR "news read " [ all " | \fIitem\fR...]"
+Show the unread or the given news and mark them as read.
+.TP
+.BR "news mark" " [\fIitem\fR...]"
+Only mark them as read.
+.TP
+.B overlay list
+List the enabled overlays.
+.TP
+.BI "overlay enable" " name" ...
+Enable and sync overlays from the official list.
+.TP
+.BI "overlay add" " name sync-type sync-uri"
+Add and sync another overlay.
+.TP
+.BI "overlay disable" " name" ...
+Disable overlays and keep their files.
+.TP
+.BI "overlay remove" " name" ...
+Disable overlays and
+.B delete their files.
+.TP
+.BR "overlay sync" " [\fIname\fR...]"
+Sync the given overlays, or all repositories.
+.SH OPTIONS
+.TP
+.BR \-p ", " \-\-pretend
+Only show what would be done (install, remove, purge, upgrade, clean, config, testing, use).
+.TP
+.BR \-y ", " \-\-yes
+Do not ask for confirmation.
+Scripts need this.
+.TP
+.BR \-1 ", " \-\-oneshot
+Install as a dependency, not as an explicit choice (install).
+.TP
+.BR \-i ", " \-\-installed
+Only installed packages (search).
+.TP
+.BR \-d ", " \-\-description
+Search descriptions too (search).
+.TP
+.BR \-e ", " \-\-exact
+Only the exact name (search).
+.TP
+.BR \-u ", " \-\-upgradable
+Only packages with a newer version, as of the last
+.B update
+(list).
+.TP
+.BR \-a ", " \-\-all
+Also versions that are held back (list \-u), all available overlays (overlay list), or the
+whole history (history).
+.TP
+.BR \-j ", " \-\-json
+Print JSON for other programs.
+The format is described in the README.
+.TP
+.BR \-f ", " \-\-force
+Also overlays that are not on the official list (overlay disable, overlay remove).
+.TP
+.B \-\-
+Pass everything after it to the package manager.
+.SS Only on Gentoo
+.TP
+.BR \-b ", " \-\-bin
+Use binary packages when available, build the rest (install, upgrade).
+.TP
+.BR \-B ", " \-\-bin\-only
+Use only binary packages (install, upgrade).
+.TP
+.BR \-s ", " \-\-source
+Always build from source (install, upgrade).
+.TP
+.BR \-k ", " \-\-kernels
+Also delete old kernels (clean).
+.TP
+.BR \-K ", " \-\-no\-kernels
+Keep them, even if the settings say otherwise (clean).
+.SH EXIT STATUS
+The one of the package manager.
+1 if nothing was found or after an error of altpkg itself.
+.SH ENVIRONMENT
+.TP
+.B ALTPKG_DISTRO
+.BR gentoo ,
+.B debian
+or
+.BR arch ,
+to override
+.IR /etc/os\-release .
+.SH FILES
+.TP
+.I /etc/altpkg/altpkg.conf
+The settings, with a comment for each of them.
+.TP
+.I /etc/altpkg/gui/gui.conf
+The settings of altpkg-gui.
+.TP
+.I /etc/portage/package.accept_keywords/packages
+.TQ
+.I /etc/portage/package.use/packages
+What
+.B altpkg testing
+and
+.B altpkg use
+change.
+.TP
+.I /var/log/emerge.log
+What
+.B altpkg history
+reads.
+Only root and members of the group portage may read it, so altpkg calls sudo or doas for others.
+.SH EXAMPLES
+.TP
+.B altpkg install \-b www\-client/firefox
+Use a binary package if there is one.
+.TP
+.B altpkg upgrade \-p
+Preview a full system upgrade.
+.TP
+.B altpkg history gcc
+Show when gcc was compiled, and how long it took.
+.TP
+.B altpkg install app\-misc/jq \-\- \-\-autounmask=y
+Pass an option to emerge.
+.SH SEE ALSO
+.BR emerge (1),
+.BR eix (1),
+.BR equery (1),
+.BR apt (8),
+.BR pacman (8)
+.PP
+https://github.com/centi07/altpkg

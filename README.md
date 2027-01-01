@@ -115,7 +115,9 @@ altpkg update   # also builds the eix database
 versions of configuration files you have changed; `config -p` only lists them.
 `category` lists the packages of a category like `games` or `internet`, and without a
 name the categories. They are groups of Gentoo categories or Debian sections.
-`altpkg help` lists every command and option.
+`altpkg help` lists every command and option, and `man altpkg` describes them. In bash and
+zsh the Tab key completes commands, options, packages and settings. In bash this needs the
+package `bash-completion`.
 
 | Option | Works with | Effect |
 |---|---|---|
@@ -127,7 +129,8 @@ name the categories. They are groups of Gentoo categories or Debian sections.
 | `-e`, `--exact` | `search` | Only the exact name |
 | `-u`, `--upgradable` | `list` | Only packages with a newer version, as of the last `update` |
 | `-a`, `--all` | `list -u` | Also newer versions that are held back, on Gentoo with the packages that need the old one |
-| `-j`, `--json` | `install -p` (Gentoo), `search`, `info`, `list`, `config`, `category`, `news`, `testing` | Print JSON, see [Scripting](#scripting) |
+| `-a`, `--all` | `history` (Gentoo) | Everything instead of the newest 50 entries |
+| `-j`, `--json` | `install -p` (Gentoo), `search`, `info`, `list`, `config`, `category`, `news`, `testing`, `use`, `history` | Print JSON, see [Scripting](#scripting) |
 
 Good to know:
 
@@ -273,6 +276,22 @@ these two files and asks whether to remove them too. With `-y` they stay.
 
 Marking needs root, or membership in the group `portage`.
 
+### History
+
+`history` shows what was installed and removed, and how long it took, the newest at the end:
+
+```
+2026-12-30 18:04  update     dev-qt/qtbase 6.12.0 -> 6.12.1  (source, 14m 8s)
+2026-12-30 18:05  new        app-misc/jq 1.8.1  (binary, 3s)
+```
+
+`history gcc` shows only packages with `gcc` in their name, and `history sys-devel/gcc`
+exactly this one, also with the average time to compile it. If several packages are built
+at once, their times overlap.
+
+This comes from `/var/log/emerge.log`, which only root and members of the group `portage`
+may read. For others altpkg calls `sudo` or `doas`, except with `--json`.
+
 ## Scripting
 
 altpkg returns the exit code of the package manager, and prints its own errors
@@ -368,6 +387,17 @@ the version that is replaced:
 ```
 
 `altpkg use list --json` is like `testing list --json`, with `use` instead of `keyword`.
+
+`altpkg history --json [package]` prints the newest 50 entries, or all of them with `-a`, the
+newest first. `action` is `new`, `update`, `downgrade`, `reinstall` or `remove`, and
+`replaced` the version that was there before. `time` is the end in seconds since 1970.
+`seconds` and `source` are `null` if unknown and for `remove`:
+
+```json
+[
+  {"name": "dev-qt/qtbase", "version": "6.12.1", "action": "update", "replaced": "6.12.0", "source": "source", "time": 1798650240, "seconds": 848}
+]
+```
 
 `altpkg category --json` prints the names of the categories.
 

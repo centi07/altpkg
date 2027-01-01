@@ -3,6 +3,7 @@
 # Usage: tests/run.sh path/to/altpkg
 
 altpkg=$(realpath "$1") || exit 1
+here=$(dirname "$(realpath "$0")")
 work=$(mktemp -d) || exit 1
 trap 'rm -rf "$work"' EXIT
 log=$work/log
@@ -540,6 +541,153 @@ says "Cannot read the list of repositories"
 mkdir -p "$lists"
 expect 0 "eselect [news] [read] [--quiet] [new]" news mark
 rm -r "$work/root/var/lib/gentoo" "$work/root/repos"
+
+# history, from the log of emerge
+mkdir -p "$work/root/var/log"
+cat > "$work/root/var/log/emerge.log" <<'LOG'
+1000: Started emerge on: Jan 01, 2027 10:00:00
+1000:  *** emerge --ask a/src
+1000:  >>> emerge (1 of 3) a/src-1.9-r1 to /
+1001:  === (1 of 3) Cleaning (a/src-1.9-r1::/r/a/src/src-1.9-r1.ebuild)
+1001:  >>> emerge (2 of 3) a/bin-pkg-1.0_rc1 to /
+1001:  === (1 of 3) Compiling/Merging (a/src-1.9-r1::/r/a/src/src-1.9-r1.ebuild)
+1002:  === (2 of 3) Merging Binary (a/bin-pkg-1.0_rc1::/p/a/bin-pkg-1.0_rc1.gpkg.tar)
+1005:  ::: completed emerge (2 of 3) a/bin-pkg-1.0_rc1 to /
+4702:  === (1 of 3) Merging (a/src-1.9-r1::/r/a/src/src-1.9-r1.ebuild)
+4722:  ::: completed emerge (1 of 3) a/src-1.9-r1 to /
+4723:  >>> emerge (3 of 3) a/fails-1 to /
+4724:  *** terminating.
+5000:  >>> emerge (1 of 2) a/src-1.10 to /
+5060:  === (1 of 2) Merging (a/src-1.10::/r/a/src/src-1.10.ebuild)
+5061:  === Unmerging... (a/src-1.9-r1)
+5062:  >>> unmerge success: a/src-1.9-r1
+5080:  ::: completed emerge (1 of 2) a/src-1.10 to /
+5081:  >>> emerge (2 of 2) a/bin-pkg-1.0_pre2 to /
+5082:  === (2 of 2) Merging Binary (a/bin-pkg-1.0_pre2::/p/x)
+5083:  >>> unmerge success: a/bin-pkg-1.0_rc1
+5084:  ::: completed emerge (2 of 2) a/bin-pkg-1.0_pre2 to /
+garbage
+6000:  >>> unmerge success: a/fails-1
+6001:  >>> unmerge success: ../x
+6002:  >>> emerge (1 of 1) a/src-1.10 to /
+6003:  === (1 of 1) Merging (a/src-1.10::/r/x)
+6004:  >>> unmerge success: a/src-1.10
+6012:  ::: completed emerge (1 of 1) a/src-1.10 to /
+7000:  ::: completed emerge (1 of 1) b/src-more-3 to /
+LOG
+TZ=UTC expect 0 "" history
+says "1970-01-01 01:18  new        a/src 1.9-r1  (source, 1h 2m)"
+says "1970-01-01 00:16  new        a/bin-pkg 1.0_rc1  (binary, 3s)"
+says "1970-01-01 01:24  update     a/src 1.9-r1 -> 1.10  (source, 1m 20s)"
+says "1970-01-01 01:24  downgrade  a/bin-pkg 1.0_rc1 -> 1.0_pre2  (binary, 2s)"
+says "1970-01-01 01:40  remove     a/fails 1"
+says "1970-01-01 01:40  reinstall  a/src 1.10  (source, 10s)"
+says "1970-01-01 01:56  new        b/src-more 3"
+count=$((count + 1)); [ "$(wc -l < "$work/out")" = 7 ] || { failed=$((failed + 1)); echo "FAIL: history"; cat "$work/out"; }
+expect 0 "" history a/src
+says "Compiled 3 times, on average in 21m 10s"
+count=$((count + 1)); grep -q more "$work/out" && { failed=$((failed + 1)); echo "FAIL: other package in the history"; }
+expect 0 "" history src
+says "b/src-more 3"
+expect 1 "" history nope
+says "No matches found"
+expect 1 "" history a b
+expect 0 "" history --json bin
+prints '  {"name": "a/bin-pkg", "version": "1.0_pre2", "action": "downgrade", "replaced": "1.0_rc1", "source": "binary", "time": 5084, "seconds": 2},
+  {"name": "a/bin-pkg", "version": "1.0_rc1", "action": "new", "replaced": null, "source": "binary", "time": 1005, "seconds": 3}'
+expect 0 "" history -j fails
+prints '  {"name": "a/fails", "version": "1", "action": "remove", "replaced": null, "source": null, "time": 6000, "seconds": null}'
+expect 0 "" history -j more
+prints '  {"name": "b/src-more", "version": "3", "action": "new", "replaced": null, "source": null, "time": 7000, "seconds": null}'
+i=0
+while [ $i -lt 60 ]; do echo "80$((i + 10)):  >>> unmerge success: c/many-$i"; i=$((i + 1)); done >> "$work/root/var/log/emerge.log"
+expect 0 "" history many
+says "These are the newest 50 of 60"
+says "c/many 59"
+count=$((count + 1)); grep -q "c/many 9$" "$work/out" && { failed=$((failed + 1)); echo "FAIL: too much history"; }
+expect 0 "" history -a many
+says "c/many 0"
+if [ "$(id -u)" != 0 ]; then
+    chmod 000 "$work/root/var/log/emerge.log"
+    expect 1 "" history --json
+    says "Only root and members of the group portage"
+    mv "$work/bin/sudo" "$work/sudo"
+    printf '#!/bin/sh\necho "sudo $1" >> "$log"\nchmod 600 "$2"\nexec "$@"\n' > "$work/bin/sudo"
+    chmod +x "$work/bin/sudo"
+    ln -s "$(command -v chmod)" "$work/bin/chmod"
+    expect 0 "sudo cat" history a/src
+    says "a/src 1.10"
+    rm "$work/bin/chmod"
+    mv "$work/sudo" "$work/bin/sudo"
+fi
+rm "$work/root/var/log/emerge.log"
+expect 1 "" history
+says "Cannot read"
+expect 1 "" history --nope
+
+# completion
+offers() {  # <expected words> <words of the command line...>
+    offered=$1
+    shift
+    expect 0 "" __complete "$@"
+    count=$((count + 1))
+    got=$(sort -u "$work/out" | tr '\n' ' ')
+    [ "$got" = "${offered:+$offered }" ] && return
+    failed=$((failed + 1))
+    echo "FAIL: completion of '$*': expected '$offered', got '$got'"
+}
+mkdir -p "$work/root/var/db/repos/gentoo/app-misc/jq" "$work/root/var/db/repos/gentoo/app-misc/jnettop" \
+    "$work/root/var/db/repos/gentoo/metadata/jx" "$work/root/var/db/repos/guru/games-fps/jq" \
+    "$work/root/var/db/pkg/app-misc/jq-1.8-r1" "$work/root/var/db/pkg/app-misc/-MERGING-jz-1" \
+    "$work/root/etc/portage/package.use"
+echo "app-misc/jq x" > "$work/root/etc/portage/package.use/packages"
+offers "update upgrade" up
+offers "help history" h
+offers "jnettop jq" install j
+offers "app-misc/" install app
+offers "app-misc/jnettop app-misc/jq" install -b app-misc/j
+offers "jq" remove j
+offers "app-misc/jq" upgrade app-misc/
+offers "jq" history jq
+offers "" install x -- j
+offers "--bin --bin-only" install --b
+offers "--all --json" history --
+offers "guru" overlay sync gu
+offers "" overlay enable gu
+offers "app-misc/jq" use remove ""
+offers "jnettop jq" use j
+offers "list" testing li
+offers "gui.start_page=" settings set gui.st
+offers "packages=auto packages=binary packages=source" settings set packages=
+offers "games graphics" category g
+offers "" nope x
+ALTPKG_DISTRO=debian offers "help" h
+ALTPKG_DISTRO=debian offers "--oneshot" install --o
+rm -r "$work/root/var/db/repos" "$work/root/var/db/pkg/app-misc" "$work/root/etc/portage/package.use"
+if command -v bash > /dev/null; then
+    bashes() {  # <line> <expected>
+        count=$((count + 1))
+        got=$(PATH="$work/bash:$PATH" bash -c '. "$1"; compopt() { :; }; COMP_LINE=$2 COMP_POINT=${#2}; _altpkg; echo "${COMPREPLY[*]}"' _ "$here/../completions/altpkg.bash" "$1")
+        [ "$got" = "$2" ] && return
+        failed=$((failed + 1))
+        echo "FAIL: bash completion of '$1': expected '$2', got '$got'"
+    }
+    mkdir "$work/bash"
+    ln -s "$altpkg" "$work/bash/altpkg"
+    bashes "altpkg up" "update upgrade"
+    bashes "altpkg category ga" "games"
+    bashes "altpkg settings set packages=b" "binary"
+    bashes "altpkg owner /e" ""
+    bashes "altpkg " "$("$altpkg" __complete "" | sort -u | tr '\n' ' ' | sed 's/ $//')"
+fi
+# The manual has all commands and options
+count=$((count + 1))
+for word in $("$altpkg" __complete ""); do
+    grep -qE "^\.(B|BI|BR) \"?$word\b" "$here/../man/altpkg.1" || { failed=$((failed + 1)); echo "FAIL: no '$word' in the manual"; }
+done
+for word in $(sed -n '/^static const OptionName/,/^};/p' "$here/../altpkg.c" | grep -o '"[a-z-]*"' | tr -d '"'); do
+    sed 's/\\//g' "$here/../man/altpkg.1" | grep -q -- "--$word\$" || { failed=$((failed + 1)); echo "FAIL: no '--$word' in the manual"; }
+done
 
 # categories
 expect 0 "" category

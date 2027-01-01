@@ -1,0 +1,14 @@
+#compdef altpkg
+# zsh completion for altpkg. altpkg itself knows what fits.
+local -a found open
+if [[ ${words[2]} == owner ]] && (( CURRENT > 2 )); then
+    _files
+    return
+fi
+found=(${(fu)"$(_call_program altpkg ${(q)words[1]} __complete ${(q)words[2,CURRENT-1]} ${(q)PREFIX} 2> /dev/null)"})
+# More follows after a category or a setting
+open=(${(M)found:#*[/=]})
+found=(${found:#*[/=]})
+compadd -S '' -a open
+local result=$?
+compadd -a found || return result
