@@ -149,7 +149,7 @@ static const Setting SETTINGS[] = {
     {"keep_kernels", NULL, 1, 20, "2"},
     {"cache_hours", NULL, 0, 720, "24"},
     {"aur", "yes no", 0, 0, "yes"},
-    {"gui.start_page", "installed search updates overlays cleaning", 0, 0, "installed"},
+    {"gui.start_page", "installed search updates cleaning", 0, 0, "installed"},
     {"gui.check_on_start", "yes no", 0, 0, "yes"},
     {"gui.watch_changes", "yes no", 0, 0, "yes"},
     {"gui.show_held", "yes no", 0, 0, "yes"},
