@@ -77,6 +77,11 @@ case "$name $*" in
         " [    5.3 M ] Total space from 18 files were freed in the distfiles directory" ;;
     "eclean-pkg --deep") printf '%s\n' "$PACKAGES" ;;
     "pgrep "*) printf '%s\n' "${PROCS-7 python emerge -a x-p --deep}"; exit "${PGREP:-1}" ;;
+    "emerge --pretend --verbose --color=n --nospinner --nodeps "*) printf '%s\n' "$FLAGS" ;;
+    "emerge --pretend --verbose --color=n --nospinner --binpkg-respect-use=y "*)
+        cat "$PORTAGE_CONFIGROOT/etc/portage/package.use/packages" > "$log.tried"
+        printf '%s\n' "$FLAGS"; [ -n "$FLAGS" ] || FAIL=emerge ;;
+    "equery --quiet --no-color depends c/two") printf 'x/one-1.2-r3\n * text\nx/b-c-3\n' ;;
     "eix --print EIX_CACHEFILE") echo "${EIX_DB:-/dev/null}"; exit 0 ;;
 esac
 line=$name
@@ -625,6 +630,73 @@ expect 1 "" history
 says "Cannot read"
 expect 1 "" history --nope
 
+# all USE flags of a package
+mkdir -p "$work/root/var/db/repos/gentoo/c/f" "$work/root/var/db/repos/gentoo/profiles/desc" "$work/root/var/db/pkg/c/f-1" "$work/root/etc/portage/package.use"
+printf '<use>\n<flag name="loc">Uses\n\t<pkg>a/b</pkg> &amp; &lt;x&gt; </flag>\n</use>\n' > "$work/root/var/db/repos/gentoo/c/f/metadata.xml"
+printf '# x\nglob - Global one\nlocal - No\n' > "$work/root/var/db/repos/gentoo/profiles/use.desc"
+echo "intel - For Intel" > "$work/root/var/db/repos/gentoo/profiles/desc/video_cards.desc"
+echo "glob video_cards_intel amd64" > "$work/root/var/db/pkg/c/f-1/USE"
+echo "+glob loc video_cards_intel" > "$work/root/var/db/pkg/c/f-1/IUSE"
+packages=$work/root/etc/portage/package.use/packages
+printf '## c\nc/f loc -glob # why\n\n## d\nd/f glob VIDEO_CARDS: loc\n' > "$packages"
+ask="emerge [--pretend] [--verbose] [--color=n] [--nospinner] [--nodeps] [--oneshot] [--usepkg=n] [--getbinpkg=n]"
+FLAGS='[ebuild     U  ] c/f-2:0::gentoo [1:0::gentoo] USE="loc* -glob (-fix) new%*" VIDEO_CARDS="intel" 7 KiB'
+export FLAGS
+expect 0 "$ask [c/f]" use flags --json c/f
+prints '  {"flag": "loc", "enabled": true, "fixed": false, "installed": false, "set": "on", "description": "Uses a/b & <x>"},
+  {"flag": "glob", "enabled": false, "fixed": false, "installed": true, "set": "off", "description": "Global one"},
+  {"flag": "fix", "enabled": false, "fixed": true, "installed": null, "set": null, "description": null},
+  {"flag": "new", "enabled": true, "fixed": false, "installed": null, "set": null, "description": null},
+  {"flag": "video_cards_intel", "enabled": true, "fixed": false, "installed": true, "set": null, "description": "For Intel"}'
+expect 0 "$ask [c/f]" use flags c/f
+says "+ loc                      (set in package.use) Uses a/b & <x>"
+FLAGS= expect 1 "$ask [c/f]" use flags -j c/f
+expect 1 "" use flags
+# and changes of them
+file_is() {  # <text>
+    count=$((count + 1))
+    [ "$(cat "$packages")" = "$1" ] && return
+    failed=$((failed + 1))
+    echo "FAIL: package.use is:"
+    cat "$packages"
+}
+before=$(cat "$packages")
+TRIED=1 expect 0 "emerge [--pretend] [--verbose] [--color=n] [--nospinner] [--binpkg-respect-use=y] [--oneshot] [c/f]" use apply --json --use c/f new --reset c/f glob
+prints '  {"name": "c/f", "version": "2", "repository": "gentoo", "action": "update", "installed": "1", "source": "source"}'
+file_is "$before"
+count=$((count + 1)); [ "$(cat "$log.tried")" = "## c${nl}c/f loc new # why${nl}${nl}## d${nl}d/f glob VIDEO_CARDS: loc" ] || { failed=$((failed + 1)); echo "FAIL: tried:"; cat "$log.tried"; }
+count=$((count + 1)); [ -z "$(ls -A "$TMPDIR")" ] || { failed=$((failed + 1)); echo "FAIL: trial is left"; }
+TRIED=1 FLAGS= expect 1 "emerge [--pretend] [--verbose] [--color=n] [--nospinner] [--binpkg-respect-use=y] [--oneshot] [c/f]" use apply --json --use c/f new
+says "emerge cannot install this"
+expect 0 "" use apply --reset d/f glob loc
+file_is "## c${nl}c/f loc -glob # why${nl}${nl}## d${nl}d/f VIDEO_CARDS: loc"
+expect 0 "" use apply --reset c/f loc --use c/f glob
+file_is "## c${nl}c/f glob # why${nl}${nl}## d${nl}d/f VIDEO_CARDS: loc"
+expect 0 "" use apply --reset c/f glob
+file_is "## d${nl}d/f VIDEO_CARDS: loc"
+expect 0 "" use apply --reset c/f glob
+expect 1 "" use apply --reset c/f
+unset FLAGS
+rm -r "$work/root/var/db/repos" "$work/root/var/db/pkg/c" "$work/root/etc/portage/package.use"
+
+# files and depends as JSON
+mkdir -p "$work/root/var/db/pkg/c/two-1.0-r1" "$work/root/var/db/pkg/c/two-2" "$work/root/var/db/pkg/c/two-more-1" "$work/root/var/db/pkg/c/-MERGING-two-3"
+printf 'dir /usr\nobj /usr/a b -> c 0123456789abcdef0123456789abcdef 17\nsym /usr/l -> a b 17\nfif /run/f\n' > "$work/root/var/db/pkg/c/two-2/CONTENTS"
+echo 4096 > "$work/root/var/db/pkg/c/two-2/SIZE"
+echo "obj /more 0 1" | tee "$work/root/var/db/pkg/c/two-more-1/CONTENTS" > "$work/root/var/db/pkg/c/-MERGING-two-3/CONTENTS"
+expect 0 "" files --json c/two
+prints '  {"name": "c/two", "version": "2", "size": 4096, "files": ["/usr/a b -> c", "/usr/l", "/run/f"]}'
+expect 1 "" files -j c/none
+prints_nothing
+for bad in two ../two "c/two c/x"; do expect 1 "" files -j $bad; done
+rm -r "$work/root/var/db/pkg/c"
+expect 0 "equery [--quiet] [--no-color] [depends] [c/two]" depends -j c/two
+prints '  {"name": "x/one", "version": "1.2-r3"},
+  {"name": "x/b-c", "version": "3"}'
+expect 1 "equery [--quiet] [--no-color] [depends] [c/none]" depends -j c/none
+prints_nothing
+ALTPKG_DISTRO=arch expect 1 "" files -j a
+
 # logs: the messages of ebuilds
 mkdir -p "$work/root/var/log/portage/elog"
 cat > "$work/root/var/log/portage/elog/summary.log" <<'LOG'
@@ -744,6 +816,8 @@ offers "guru" overlay sync gu
 offers "" overlay enable gu
 offers "app-misc/jq" use remove ""
 offers "jnettop jq" use j
+offers "flags" use fl
+offers "jnettop jq" use flags j
 offers "list" testing li
 offers "builds" logs b
 offers "gui.start_page=" settings set gui.st

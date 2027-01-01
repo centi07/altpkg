@@ -2259,6 +2259,56 @@ static int addUseFlags(Args* lines, const char* package, const Args* flags) {
     return missing;
 }
 
+// The flags of a line after the package, without groups like "VIDEO_CARDS: x" and comments
+static size_t plainFlags(const char* text) {
+    size_t length = 0;
+    while (text[length] && text[length] != '#') {
+        const size_t start = length + strspn(text + length, " \t"), size = strcspn(text + start, " \t#");
+        if (size == 0 || text[start + size - 1] == ':') break;
+        length = start + size;
+    }
+    return length;
+}
+
+static int removeEntry(Args* lines, const char* atom);
+
+// Take these flags out of all lines for the package, whether they are on or off there
+static int resetUseFlags(Args* lines, const char* package, const Args* flags) {
+    int found = 0, kept = 0;
+    for (size_t i = 0; i < lines->count; i++) {
+        const char* rest = entryOf(lines->items[i], package);
+        if (!rest) continue;
+        const size_t end = plainFlags(rest);
+        char* line = makeText("%s", package);
+        for (const char* word = rest; word < rest + end;) {
+            word += strspn(word, " \t");
+            const size_t length = strcspn(word, " \t#");
+            if (length == 0) break;
+            if (mentionsFlag(flags, word, length)) {
+                found = 1;
+            } else {
+                char* longer = makeText("%s %.*s", line, (int)length, word);
+                free(line);
+                line = longer;
+            }
+            word += length;
+        }
+        char* whole = makeText("%s%s", line, rest + end);
+        free(line);
+        const char* left = entryOf(whole, package);
+        left += left ? strspn(left, " \t") : 0;
+        kept |= left && *left && *left != '#';
+        free((char*)lines->items[i]);
+        lines->items[i] = whole;
+    }
+    if (found && !kept) return removeEntry(lines, package);
+    for (size_t i = lines->count; found && i-- > 0;) {
+        const char* rest = entryOf(lines->items[i], package);
+        if (rest && !rest[strspn(rest, " \t")]) dropLine(lines, i);
+    }
+    return found;
+}
+
 // Cut "=category/name-1.2-r3:0::repository" into its name and version
 static char* cutAtom(char* atom) {
     atom[strcspn(atom, ":")] = '\0';
@@ -2400,22 +2450,34 @@ static int testingKeyword(char* keyword, size_t size) {
 
 // testing apply, use apply: run as root, also for altpkg-gui through pkexec. They never
 // call sudo.
-//   [--remove] [--testing] category/name[::repository]... [--use] category/name[::repository] flag...
+//   [--json] [--remove] [--testing] category/name[::repository]... [--use] category/name[::repository] flag...
+//   [--reset] category/name flag...
+// --reset takes flags out again. With --json nothing is changed: it only asks emerge to install
+// the packages with these changes, and prints what that would do.
 // The repository is accepted for altpkg-gui, but not written. --testing and --use select the
 // file for what follows. Either everything is done or nothing.
+static int tryEntries(OpenFile* files, const Args* packages);
+
 static int applyEntries(PackageFile file, char** argv) {
     OpenFile files[PACKAGE_FILES];
     int result = openPackageFile(FILE_KEYWORDS, &files[FILE_KEYWORDS]);
     result |= openPackageFile(FILE_USE, &files[FILE_USE]);
-    int removing = 0, count = 0;
+    int removing = 0, resetting = 0, trying = 0, count = 0;
+    Args packages = {0};
     char keyword[66] = "";
     for (; result == 0 && *argv; argv++) {
-        if (strcmp(*argv, "--remove") == 0) {
+        if (strcmp(*argv, "--json") == 0) {
+            trying = 1;
+        } else if (strcmp(*argv, "--remove") == 0) {
             removing = 1;
+        } else if (strcmp(*argv, "--reset") == 0) {
+            file = FILE_USE;
+            resetting = 1;
         } else if (strcmp(*argv, "--testing") == 0) {
             file = FILE_KEYWORDS;
         } else if (strcmp(*argv, "--use") == 0) {
             file = FILE_USE;
+            resetting = 0;
         } else if (removing) {
             count++;
             files[file].changed = 1;
@@ -2439,6 +2501,8 @@ static int applyEntries(PackageFile file, char** argv) {
             } else if (file == FILE_USE && flags.count == 0) {
                 fprintf(stderr, "Error: No USE flags for '%s'.\n", name);
                 result = 1;
+            } else if (file == FILE_USE && resetting) {
+                files[file].changed |= resetUseFlags(&files[file].lines, name, &flags);
             } else if (file == FILE_USE) {
                 files[file].changed |= addUseFlags(&files[file].lines, name, &flags);
             } else {
@@ -2446,15 +2510,22 @@ static int applyEntries(PackageFile file, char** argv) {
                 if (result == 0) files[file].changed |= addKeyword(&files[file].lines, name, keyword);
             }
             freeArgs(&flags);
-            free(name);
+            addArg(&packages, name);
         }
     }
     if (result == 0 && count == 0) {
         fprintf(stderr, "Error: Missing argument for 'apply'.\n");
         result = 1;
     }
+    if (trying && result == 0) {
+        result = tryEntries(files, &packages);
+    } else if (trying) {
+        printf("[]\n");
+    }
+    for (size_t i = 0; i < packages.count; i++) free((char*)packages.items[i]);
+    freeArgs(&packages);
     for (int i = 0; i < PACKAGE_FILES; i++) {
-        if (result == 0 && files[i].changed) result = savePackageFile(&files[i]);
+        if (!trying && result == 0 && files[i].changed) result = savePackageFile(&files[i]);
         for (size_t j = 0; j < files[i].lines.count; j++) free((char*)files[i].lines.items[j]);
         freeArgs(&files[i].lines);
     }
@@ -2652,6 +2723,26 @@ static void readMerges(ChangeList* list, const char* output) {
     free(text);
 }
 
+// Print the packages in the output of emerge as JSON, or none after an error. Changes the text.
+static void printMerges(char* output, int failed) {
+    int count = 0;
+    char* rest = output;
+    printf("[");
+    for (char* line; !failed && (line = nextField(&rest, '\n'));) {
+        Merge merge;
+        if (!readMerge(&merge, line)) continue;
+        printf("%s\n  {\"name\": ", count++ > 0 ? "," : "");
+        printJsonString(merge.name, strlen(merge.name));
+        printJsonField("version", merge.version);
+        printJsonField("repository", merge.repository);
+        printJsonField("action", merge.action);
+        printJsonField("installed", merge.installed);
+        printJsonField("source", merge.binary ? "binary" : "source");
+        printf("}");
+    }
+    printf("%s]\n", count > 0 ? "\n" : "");
+}
+
 // install --pretend --json: everything that emerge would install, with the dependencies
 static int printPlan(const Options* opts) {
     if (!opts->pretend) {
@@ -2666,22 +2757,7 @@ static int printPlan(const Options* opts) {
     addAll(&args, &opts->extra);
     const int result = captureAll(args, 2, &output);
     if (result != 0) fprintf(stderr, "%s\nError: emerge cannot install this.\n", output);
-    int count = 0;
-    char* rest = output;
-    printf("[");
-    for (char* line; result == 0 && (line = nextField(&rest, '\n'));) {
-        Merge merge;
-        if (!readMerge(&merge, line)) continue;
-        printf("%s\n  {\"name\": ", count++ > 0 ? "," : "");
-        printJsonString(merge.name, strlen(merge.name));
-        printJsonField("version", merge.version);
-        printJsonField("repository", merge.repository);
-        printJsonField("action", merge.action);
-        printJsonField("installed", merge.installed);
-        printJsonField("source", merge.binary ? "binary" : "source");
-        printf("}");
-    }
-    printf("%s]\n", count > 0 ? "\n" : "");
+    printMerges(output, result);
     free(output);
     return result;
 }
@@ -2917,6 +2993,263 @@ static int neededChanges(ChangeList* list, const Options* opts, int use) {
     return result;
 }
 
+// Read a file of an installed package
+static char* readInstalled(const char* category, const char* package, const char* file) {
+    char path[4096];
+    char* inside = makeText("/var/db/pkg/%s/%s/%s", category, package, file);
+    char* text = NULL;
+    if (systemPath(path, sizeof(path), inside) && access(path, R_OK) == 0) captureAll(ARGS("cat", path), 0, &text);
+    free(inside);
+    return text;
+}
+
+// Ask emerge to install the packages with the changed files, in a temporary configuration
+static int tryEntries(OpenFile* files, const Args* packages) {
+    char root[2048];
+    int result = createTrial(root, sizeof(root));
+    for (int file = 0; result == 0 && file < PACKAGE_FILES; file++) {
+        if (!files[file].changed) continue;
+        // Replaces the link to the real file
+        OpenFile trial = files[file];
+        trial.exists = 0;
+        snprintf(trial.path, sizeof(trial.path), "%s/etc/portage/%s/packages", root, PACKAGE_FILE_NAMES[file]);
+        result = savePackageFile(&trial);
+    }
+    if (result != 0) {
+        fprintf(stderr, "Error: Cannot create a temporary configuration.\n");
+        printf("[]\n");
+        removeTrial(root);
+        return 1;
+    }
+    const char* before = getenv("PORTAGE_CONFIGROOT");
+    char* saved = before ? makeText("%s", before) : NULL;
+    char* configuration = makeText("%s/", root);
+    char* output;
+    Args args = ARGS("emerge", "--pretend", "--verbose", "--color=n", "--nospinner", "--binpkg-respect-use=y", "--oneshot");
+    for (size_t i = 0; i < packages->count; i++) {
+        int known = 0;
+        for (size_t j = 0; j < i; j++) known |= strcmp(packages->items[i], packages->items[j]) == 0;
+        if (!known) addArg(&args, packages->items[i]);
+    }
+    setenv("PORTAGE_CONFIGROOT", configuration, 1);
+    result = captureAll(args, 2, &output);
+    setOrUnset("PORTAGE_CONFIGROOT", saved);
+    removeTrial(root);
+    if (result != 0) fprintf(stderr, "%s\nError: emerge cannot install this.\n", output);
+    printMerges(output, result);
+    free(output);
+    free(configuration);
+    free(saved);
+    return result;
+}
+
+// What metadata.xml says about a flag, without tags: <flag name="x">Text with <pkg>a/b</pkg></flag>
+static char* localDescription(const char* xml, const char* flag) {
+    static const char* const entities[][2] = {{"&lt;", "<"}, {"&gt;", ">"}, {"&quot;", "\""}, {"&apos;", "'"}, {"&amp;", "&"}};
+    char* start = makeText("<flag name=\"%s\"", flag);
+    const char* text = xml ? strstr(xml, start) : NULL;
+    free(start);
+    const char* end = text ? strstr(text, "</flag>") : NULL;
+    text = text ? strchr(text, '>') : NULL;
+    if (!text || !end || text > end) return NULL;
+    char* result = makeText("%.*s", (int)(end - text - 1), text + 1);
+    char* out = result;
+    for (const char* in = result; *in;) {
+        if (*in == '<') {
+            in += strcspn(in, ">");
+            in += *in == '>';
+        } else if (strchr(" \t\r\n", *in)) {
+            in += strspn(in, " \t\r\n");
+            if (out > result && out[-1] != ' ') *out++ = ' ';
+        } else {
+            size_t entity = 0;
+            while (entity < 5 && strncmp(in, entities[entity][0], strlen(entities[entity][0])) != 0) entity++;
+            const char c = entity < 5 ? *entities[entity][1] : *in;
+            in += entity < 5 ? strlen(entities[entity][0]) : 1;
+            *out++ = c;
+        }
+    }
+    while (out > result && out[-1] == ' ') out--;
+    *out = '\0';
+    return result;
+}
+
+// What a file like use.desc says, with lines like "flag - Text"
+static char* globalDescription(const char* repository, const char* file, const char* flag) {
+    char path[4096];
+    char* name = makeText("/var/db/repos/%s/profiles/%s", repository, file);
+    char* text = systemPath(path, sizeof(path), name) ? readText(path) : NULL;
+    char *rest = text, *result = NULL;
+    const size_t length = strlen(flag);
+    for (char* line; !result && rest && (line = nextField(&rest, '\n'));) {
+        if (strncmp(line, flag, length) == 0 && strncmp(line + length, " - ", 3) == 0) result = makeText("%s", line + length + 3);
+    }
+    free(text);
+    free(name);
+    return result;
+}
+
+// Read USE or IUSE of the installed version, or else of any other one
+static char* installedFlags(const char* name, const char* version, const char* file) {
+    char directory[4096];
+    char* category = makeText("%.*s", (int)strcspn(name, "/"), name);
+    char* exact = makeText("%s-%s", strchr(name, '/') + 1, version);
+    char* text = readInstalled(category, exact, file);
+    char* below = makeText("/var/db/pkg/%s", category);
+    DIR* dir = !text && systemPath(directory, sizeof(directory), below) ? opendir(directory) : NULL;
+    for (struct dirent* entry; dir && !text && (entry = readdir(dir));) {
+        char* installed = makeText("%s/%s", category, entry->d_name);
+        if (entry->d_name[0] != '-' && cutAtom(installed) && strcmp(installed, name) == 0) {
+            text = readInstalled(category, entry->d_name, file);
+        }
+        free(installed);
+    }
+    if (dir) closedir(dir);
+    free(below);
+    free(exact);
+    free(category);
+    return text;
+}
+
+// Whether the flag is on (1) or off (-1) in the lines for the package, or not there
+static int ownFlag(const Args* lines, const char* package, const char* flag) {
+    int state = 0;
+    for (size_t i = 0; i < lines->count; i++) {
+        const char* rest = entryOf(lines->items[i], package);
+        if (!rest) continue;
+        char* words = makeText("%.*s", (int)plainFlags(rest), rest);
+        char* off = makeText("-%s", flag);
+        if (containsWord(words, flag)) state = 1;
+        if (containsWord(words, off)) state = -1;
+        free(off);
+        free(words);
+    }
+    return state;
+}
+
+// IUSE has the defaults of an ebuild in front, like "+flag"
+static int hasFlag(const char* words, const char* flag) {
+    char *on = makeText("+%s", flag), *off = makeText("-%s", flag);
+    const int found = containsWord(words, flag) || containsWord(words, on) || containsWord(words, off);
+    free(on);
+    free(off);
+    return found;
+}
+
+// use flags: all USE flags of a package as emerge would use them now
+static int useFlags(const char* package, int json) {
+    char* output;
+    // Without dependencies, so that it is fast and works for every package that is not masked
+    int result = captureAll(ARGS("emerge", "--pretend", "--verbose", "--color=n", "--nospinner", "--nodeps", "--oneshot",
+                                 "--usepkg=n", "--getbinpkg=n", package), 2, &output);
+    char* copy = makeText("%s", output);
+    char *line = NULL, *rest = copy, *name = NULL;
+    Merge merge = {0};
+    for (char* next; result == 0 && (next = nextField(&rest, '\n'));) {
+        const size_t offset = (size_t)(next - copy);
+        if (!readMerge(&merge, next)) continue;
+        line = output + offset;
+        name = makeText("%s", merge.name);
+        line[strcspn(line, "\n")] = '\0';
+        break;
+    }
+    if (!line) {
+        fprintf(stderr, "%s\nError: emerge does not tell the USE flags of '%s'.\n", output, package);
+        if (json) printf("[]\n");
+        free(copy);
+        free(output);
+        return result != 0 ? result : 1;
+    }
+    const char* repository = merge.repository ? merge.repository : "gentoo";
+    OpenFile file;
+    if (openPackageFile(FILE_USE, &file) != 0) file.lines.count = 0;
+    char path[4096];
+    char* inside = makeText("/var/db/repos/%s/%s/metadata.xml", repository, name);
+    char* xml = systemPath(path, sizeof(path), inside) ? readText(path) : NULL;
+    free(inside);
+    char *use = installedFlags(name, merge.version, "USE"), *all = installedFlags(name, merge.version, "IUSE");
+    for (char* p = use; p && (p = strchr(p, '\n'));) *p = ' ';
+    for (char* p = all; p && (p = strchr(p, '\n'));) *p = ' ';
+
+    // USE="a -b (-c) d* -e%" VIDEO_CARDS="x": in parentheses what the profile has fixed, and
+    // with other marks what is different from the installed version
+    int count = 0;
+    if (json) printf("[");
+    for (char* group = line; (group = strstr(group, "=\"" ));) {
+        char *values = group + 2, *end = strchr(values, '"'), *start = group;
+        while (start > line && (start[-1] == '_' || (start[-1] >= 'A' && start[-1] <= 'Z') || (start[-1] >= '0' && start[-1] <= '9'))) start--;
+        if (!end) break;
+        char* variable = makeText("%.*s", (int)(group - start), start);
+        for (char* p = variable; *p; p++) *p += *p >= 'A' && *p <= 'Z' ? 'a' - 'A' : 0;
+        *end = '\0';
+        group = end + 1;
+        for (char* word; (word = strtok(values, " "));) {
+            values = NULL;
+            const int fixed = *word == '(';
+            word += strspn(word, "({");
+            const int off = *word == '-';
+            word += off;
+            word[strcspn(word, ")}*%")] = '\0';
+            const int plain = strcmp(variable, "use") == 0;
+            char* flag = plain ? makeText("%s", word) : makeText("%s_%s", variable, word);
+            if (!isUseFlag(flag)) {
+                free(flag);
+                continue;
+            }
+            char* description = localDescription(xml, flag);
+            char* list = plain ? makeText("use.desc") : makeText("desc/%s.desc", variable);
+            if (!description) description = globalDescription(repository, list, word);
+            if (!description && strcmp(repository, "gentoo") != 0) description = globalDescription("gentoo", list, word);
+            free(list);
+            const int own = ownFlag(&file.lines, name, flag);
+            const int known = all && hasFlag(all, flag);
+            if (json) {
+                printf("%s\n  {\"flag\": ", count > 0 ? "," : "");
+                printJsonString(flag, strlen(flag));
+                printf(", \"enabled\": %s, \"fixed\": %s, \"installed\": %s", off ? "false" : "true", fixed ? "true" : "false",
+                       !known ? "null" : containsWord(use ? use : "", flag) ? "true" : "false");
+                printJsonField("set", own > 0 ? "on" : own < 0 ? "off" : NULL);
+                printJsonField("description", description);
+                printf("}");
+            } else {
+                printf("%c %-24s %s%s%s\n", off ? '-' : '+', flag, fixed ? "(fixed by the profile) " : "",
+                       own ? "(set in package.use) " : "", description ? description : "");
+            }
+            count++;
+            free(description);
+            free(flag);
+        }
+        free(variable);
+    }
+    if (json) {
+        printf("%s]\n", count > 0 ? "\n" : "");
+    } else if (count == 0) {
+        printf("%s has no USE flags.\n", name);
+    }
+    for (size_t i = 0; i < file.lines.count; i++) free((char*)file.lines.items[i]);
+    freeArgs(&file.lines);
+    free(use);
+    free(all);
+    free(xml);
+    free(name);
+    free(copy);
+    free(output);
+    return 0;
+}
+
+static int flagsCommand(char** argv) {
+    Options opts = {0};
+    int result = parseOptions(&opts, "use flags", "j", "", 0, argv);
+    if (result == 0 && opts.names.count != 1) {
+        fprintf(stderr, "Error: 'use flags' needs a single package.\n");
+        result = 1;
+    }
+    if (result == 0) result = useFlags(opts.names.items[0], opts.json);
+    freeArgs(&opts.names);
+    freeArgs(&opts.extra);
+    return result;
+}
+
 // Whether the package of the atom is installed, in any version, slot and from any
 // repository. Returns -1 if the atom is not for a single package.
 static int isAtomInstalled(const char* atom) {
@@ -2996,6 +3329,7 @@ static int listEntries(PackageFile file, int json) {
 // testing and use with list, remove or apply. Anything else is a package.
 static int entriesCommand(PackageFile file, const char* action, char** argv) {
     if (strcmp(action, "apply") == 0) return applyEntries(file, argv);
+    if (strcmp(action, "flags") == 0) return flagsCommand(argv);
     const char* command = file == FILE_USE ? "use" : "testing";
     const int list = strcmp(action, "list") == 0;
     Options opts = {0};
@@ -3609,6 +3943,91 @@ static int gentooHistory(const Options* opts) {
     for (size_t i = 0; i < list.count; i++) freeEvent(&list.items[i]);
     free(list.items);
     return result != 0 ? result : kept > 0 ? 0 : 1;
+}
+
+/* ---------- Gentoo package contents ---------- */
+
+// The path in a line of CONTENTS, or NULL for a directory:
+//   obj /usr/bin/a b 0123456789abcdef0123456789abcdef 1700000000
+//   sym /usr/lib/a -> b 1700000000
+static char* contentsPath(char* line) {
+    const int file = strncmp(line, "obj ", 4) == 0, link = strncmp(line, "sym ", 4) == 0;
+    if (!file && !link) return strncmp(line, "fif ", 4) == 0 || strncmp(line, "dev ", 4) == 0 ? line + 4 : NULL;
+    char* end = link ? strstr(line, " -> ") : NULL;
+    if (end) *end = '\0';
+    for (int i = 0; file && i < 2; i++) {
+        if ((end = strrchr(line + 4, ' '))) *end = '\0';
+    }
+    return line + 4;
+}
+
+// files --json: the files of each installed version, without directories
+static int filesJson(const char* name) {
+    char directory[4096];
+    char* category = makeText("%.*s", (int)strcspn(name, "/"), name);
+    char* below = makeText("/var/db/pkg/%s", category);
+    DIR* dir = systemPath(directory, sizeof(directory), below) ? opendir(directory) : NULL;
+    int count = 0;
+    printf("[");
+    for (struct dirent* entry; dir && (entry = readdir(dir));) {
+        char* installed = makeText("%s/%s", category, entry->d_name);
+        const char* version = entry->d_name[0] == '-' ? NULL : cutAtom(installed);
+        char* text = version && strcmp(installed, name) == 0 ? readInstalled(category, entry->d_name, "CONTENTS") : NULL;
+        if (text) {
+            char* size = readInstalled(category, entry->d_name, "SIZE");
+            printf("%s\n  {\"name\": ", count++ > 0 ? "," : "");
+            printJsonString(name, strlen(name));
+            printJsonField("version", version);
+            printf(", \"size\": %lld, \"files\": [", size ? strtoll(size, NULL, 10) : 0);
+            int files = 0;
+            char* rest = text;
+            for (char* line; (line = nextField(&rest, '\n'));) {
+                const char* path = contentsPath(line);
+                if (!path) continue;
+                if (files++ > 0) printf(", ");
+                printJsonString(path, strlen(path));
+            }
+            printf("]}");
+            free(size);
+        }
+        free(text);
+        free(installed);
+    }
+    printf("%s]\n", count > 0 ? "\n" : "");
+    if (dir) closedir(dir);
+    free(below);
+    free(category);
+    return count > 0 ? 0 : 1;
+}
+
+// depends --json: the installed packages that need this one
+static int dependsJson(const char* name) {
+    char* output = NULL;
+    int count = 0, result = requireTool("equery", "app-portage/gentoolkit");
+    if (result == 0) result = captureAll(ARGS("equery", "--quiet", "--no-color", "depends", name), 0, &output);
+    printf("[");
+    char* rest = output;
+    for (char* line; rest && (line = nextField(&rest, '\n'));) {
+        const char* version = cutAtom(line);
+        if (!version || !isPackageName(line)) continue;
+        printf("%s\n  {\"name\": ", count++ > 0 ? "," : "");
+        printJsonString(line, strlen(line));
+        printJsonField("version", version);
+        printf("}");
+    }
+    printf("%s]\n", count > 0 ? "\n" : "");
+    free(output);
+    return count > 0 ? 0 : result != 0 ? result : 1;
+}
+
+static int contentsJson(CommandId id, const Options* opts) {
+    const char* name = opts->names.items[0];
+    if (opts->names.count > 1 || !isPackageName(name)) {
+        fprintf(stderr, "Error: '--json' needs a single package like category/name here.\n");
+        printf("[]\n");
+        return 1;
+    }
+    return id == CMD_FILES ? filesJson(name) : dependsJson(name);
 }
 
 /* ---------- Gentoo logs ---------- */
@@ -4746,7 +5165,7 @@ static void printHelp(void) {
         "  -j, --json             Print JSON for other programs (search, info, list,\n"
         "                         config, category, news, testing, use, history,\n"
         "                         logs, overlay list;\n"
-        "                         install with -p on Gentoo)\n"
+        "                         on Gentoo also files, depends, and install with -p)\n"
         "  --                     Pass everything after it to the package manager\n"
         "\n"
         "Gentoo only:\n"
@@ -4763,6 +5182,7 @@ static void printHelp(void) {
         "  use <package>...       Set the USE flags that these packages and their dependencies\n"
         "                         need, in package.use, and accept testing versions if they\n"
         "                         are needed; shows what is installed again and asks first\n"
+        "  use flags <package>    Show all USE flags of a package, what they do and their state\n"
         "  use list               List what is set there\n"
         "  use remove <package>...\n"
         "                         Remove all entries of these packages there\n"
@@ -4813,9 +5233,9 @@ static const Command COMMANDS[] = {
     {"search", CMD_SEARCH, 1, 1, 0, "idej", "idej"},
     {"info", CMD_INFO, 1, 1, 0, "j", "j"},
     {"list", CMD_LIST, 0, 0, 0, "jua", "jua"},
-    {"files", CMD_FILES, 1, ANY, 0, "", ""},
+    {"files", CMD_FILES, 1, ANY, 0, "j", ""},
     {"owner", CMD_OWNER, 1, ANY, 0, "", ""},
-    {"depends", CMD_DEPENDS, 1, ANY, 0, "", ""},
+    {"depends", CMD_DEPENDS, 1, ANY, 0, "j", ""},
     {"clean", CMD_CLEAN, 0, 0, 0, "kKpy", "py"},
     {"config", CMD_CONFIG, 0, 0, 0, "pj", "pj"},
     {"category", CMD_CATEGORY, 0, 1, 0, "j", "j"},
@@ -4831,6 +5251,7 @@ static int runGentoo(CommandId id, const Options* opts) {
     if (id == CMD_LOGS) return gentooLogs(opts);
     if (id == CMD_TESTING || id == CMD_USE) return gentooNeeds(opts, id == CMD_USE);
     if (opts->json && id == CMD_INSTALL) return printPlan(opts);
+    if (opts->json && (id == CMD_FILES || id == CMD_DEPENDS)) return contentsJson(id, opts);
     if (opts->json || id == CMD_CATEGORY) return gentooJson(id, opts);
     switch (id) {
         case CMD_INSTALL: return gentooInstall(opts);
@@ -5046,6 +5467,14 @@ static int completeCommand(int count, char** words) {
         offerWords("--json", word);
         return 0;
     }
+    if (command->id == CMD_USE && strcmp(action, "flags") == 0) {
+        if (*word == '-') {
+            offerWords("--json", word);
+        } else {
+            offerRepositories(word, 1);
+        }
+        return 0;
+    }
     if (entries && strcmp(action, "remove") == 0) {
         offerEntries(command->id == CMD_USE ? FILE_USE : FILE_KEYWORDS, word);
         return 0;
@@ -5062,7 +5491,7 @@ static int completeCommand(int count, char** words) {
     }
     if (command->id == CMD_LOGS && count == 2) offerWords("builds show", word);
     if (command->id == CMD_LOGS && count > 2) return 0;
-    if (entries && count == 2) offerWords("list remove", word);
+    if (entries && count == 2) offerWords(command->id == CMD_USE ? "flags list remove" : "list remove", word);
     switch (command->id) {
         case CMD_INSTALL:
         case CMD_SEARCH:
@@ -5119,7 +5548,8 @@ int main(int argc, char* argv[]) {
 
     const int use = strcmp(cmd, "use") == 0;
     if ((use || strcmp(cmd, "testing") == 0) && argc > 2 && distro == DISTRO_GENTOO &&
-        (strcmp(argv[2], "apply") == 0 || strcmp(argv[2], "list") == 0 || strcmp(argv[2], "remove") == 0)) {
+        (strcmp(argv[2], "apply") == 0 || strcmp(argv[2], "list") == 0 || strcmp(argv[2], "remove") == 0 ||
+         (use && strcmp(argv[2], "flags") == 0))) {
         return entriesCommand(use ? FILE_USE : FILE_KEYWORDS, argv[2], argv + 3);
     }
     int news = strcmp(cmd, "news") == 0;

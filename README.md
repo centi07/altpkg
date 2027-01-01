@@ -130,7 +130,7 @@ package `bash-completion`.
 | `-u`, `--upgradable` | `list` | Only packages with a newer version, as of the last `update` |
 | `-a`, `--all` | `list -u` | Also newer versions that are held back, on Gentoo with the packages that need the old one |
 | `-a`, `--all` | `history`, `logs` (Gentoo) | Everything instead of the newest 50 entries |
-| `-j`, `--json` | `install -p` (Gentoo), `search`, `info`, `list`, `config`, `category`, `news`, `testing`, `use`, `history`, `logs` | Print JSON, see [Scripting](#scripting) |
+| `-j`, `--json` | `install -p`, `files` and `depends` (Gentoo), `search`, `info`, `list`, `config`, `category`, `news`, `testing`, `use`, `history`, `logs` | Print JSON, see [Scripting](#scripting) |
 
 Good to know:
 
@@ -257,6 +257,9 @@ If the file already has a line for the package, the flags go there and its other
 stay. Testing versions that are needed too are accepted at the same time. `-p`, `-y`,
 `use list` and `use remove <package>...` work like those of `testing`; `use remove` takes
 out all lines of the package. Licenses and masked packages are still up to you.
+
+`use flags <package>` shows all USE flags of a package with their descriptions: `+` is on and
+`-` is off, as emerge would use them now. In altpkg-gui they can be changed there.
 
 altpkg first tries the changes in a temporary configuration, with the options that emerge
 has for an installation, and adds what is still missing. It only offers changes with which
@@ -426,6 +429,28 @@ still running. `log` has at most the last 512 KiB, and `size` is the whole size 
 ```json
 [
   {"name": "app-misc/jq", "version": "1.8.1", "time": 1798650240, "failed": true, "size": 48211, "log": "…"}
+]
+```
+
+`altpkg use flags --json <package>` prints all USE flags of a package as emerge would use them
+now. `fixed` ones cannot be changed, as the profile forces or masks them. `installed` is the
+state in the installed version, or `null` if it does not have the flag, and `set` is `on`,
+`off` or `null`, as in the file of `altpkg use`:
+
+```json
+[
+  {"flag": "vaapi", "enabled": false, "fixed": false, "installed": false, "set": null, "description": "Enable Video Acceleration API for hardware decoding"}
+]
+```
+
+`altpkg files --json <package>` (Gentoo) prints the files of each installed version, without
+directories, and their `size` in bytes. `altpkg depends --json <package>` (Gentoo) prints the
+`name` and `version` of the installed packages that need it. Both take a single package with
+its category:
+
+```json
+[
+  {"name": "app-misc/jq", "version": "1.8.1", "size": 921600, "files": ["/usr/bin/jq", "/usr/lib64/libjq.so"]}
 ]
 ```
 
