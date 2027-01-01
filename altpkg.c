@@ -2,6 +2,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <glob.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -689,13 +690,88 @@ static int gentooInstall(const Options* opts) {
     return report("Install", runEmerge(opts, args));
 }
 
+// Path of a system file. ALTPKG_ROOT moves them elsewhere for the tests.
+static int systemPath(char* path, size_t size, const char* file) {
+    const char* root = getenv("ALTPKG_ROOT");
+    int length = snprintf(path, size, "%s%s", root ? root : "", file);
+    return length > 0 && (size_t)length < size;
+}
+
+// Add "category/name:slot" for every installed slot of a package, as emerge would
+// otherwise go to the highest slot. The caller frees the strings in atoms.
+// Returns 0 if the package is installed.
+static int addInstalledSlots(Args* atoms, const char* name) {
+    char file[1024], pattern[4096];
+    snprintf(file, sizeof(file), "/var/db/pkg/%s%s-[0-9]*", strchr(name, '/') ? "" : "*/", name);
+    glob_t found;
+    if (strpbrk(name, "*?[\\") || !systemPath(pattern, sizeof(pattern), file) ||
+        glob(pattern, 0, NULL, &found) != 0) {
+        return 1;
+    }
+    size_t before = atoms->count, length = strlen(strrchr(name, '/') ? strrchr(name, '/') + 1 : name);
+    for (size_t i = 0; i < found.gl_pathc; i++) {
+        // ".../category/name-version", where only a revision may follow after a "-".
+        // Otherwise it is another package, like font-100dpi-1.0 for font.
+        char* package = strrchr(found.gl_pathv[i], '/') + 1;
+        const char* revision = strchr(package + length + 1, '-');
+        if (revision && (revision[1] != 'r' || revision[2 + strspn(revision + 2, "0123456789")])) continue;
+
+        char slot[256] = "";
+        snprintf(pattern, sizeof(pattern), "%s/SLOT", found.gl_pathv[i]);
+        FILE* stream = fopen(pattern, "r");
+        if (!stream) continue;
+        if (fgets(slot, sizeof(slot), stream)) slot[strcspn(slot, "/\n")] = '\0';
+        fclose(stream);
+        package[length] = '\0';
+        package[-1] = '\0';
+        const char* category = strrchr(found.gl_pathv[i], '/') + 1;
+        char* atom = malloc(strlen(category) + length + strlen(slot) + 3);
+        if (!atom) {
+            fprintf(stderr, "Error: Out of memory.\n");
+            exit(1);
+        }
+        sprintf(atom, "%s/%s:%s", category, package, slot);
+        addArg(atoms, atom);
+    }
+    globfree(&found);
+    return atoms->count > before ? 0 : 1;
+}
+
+// Update only some packages, without recording them as an explicit choice
+static int gentooUpgradeSome(const Options* opts) {
+    Args atoms = {0};
+    int result = 0;
+    for (size_t i = 0; i < opts->names.count && result == 0; i++) {
+        if (addInstalledSlots(&atoms, opts->names.items[i]) != 0) {
+            fprintf(stderr, "Error: Package '%s' is not installed.\n", opts->names.items[i]);
+            result = 1;
+        }
+    }
+    if (result == 0) {
+        Args args = emergeArgs(opts);
+        addSourceFlags(&args, opts->source);
+        addArg(&args, "--update");
+        addArg(&args, "--oneshot");
+        addAll(&args, &atoms);
+        result = report("Upgrade", runEmerge(opts, args));
+    }
+    for (size_t i = 0; i < atoms.count; i++) free((char*)atoms.items[i]);
+    freeArgs(&atoms);
+    return result;
+}
+
+static void addWorldUpdate(Args* args) {
+    addArg(args, "--update");
+    addArg(args, "--deep");
+    addArg(args, "--newuse");
+    addArg(args, "@world");
+}
+
 static int gentooUpgrade(const Options* opts) {
+    if (opts->names.count > 0) return gentooUpgradeSome(opts);
     Args args = emergeArgs(opts);
     addSourceFlags(&args, opts->source);
-    addArg(&args, "--update");
-    addArg(&args, "--deep");
-    addArg(&args, "--newuse");
-    addArg(&args, "@world");
+    addWorldUpdate(&args);
     return report("Upgrade", runEmerge(opts, args));
 }
 
@@ -844,18 +920,11 @@ static void addEixFilters(Args* args, const Options* opts) {
     }
 }
 
-// Packages that 'upgrade' would update. By default eix also counts versions in a
+// Packages with a newer version. By default eix also counts versions in a
 // higher slot, which emerge does not install on its own.
 static void addEixUpgradable(Args* args) {
     setenv("UPGRADE_TO_HIGHEST_SLOT", "false", 1);
     addArg(args, "-u");
-}
-
-// Path of a system file. ALTPKG_ROOT moves them elsewhere for the tests.
-static int systemPath(char* path, size_t size, const char* file) {
-    const char* root = getenv("ALTPKG_ROOT");
-    int length = snprintf(path, size, "%s%s", root ? root : "", file);
-    return length > 0 && (size_t)length < size;
 }
 
 // Portage keeps the checksum of the binary package a package was installed from
@@ -918,6 +987,75 @@ static void gentooBinaries(PackageList* list) {
     sortPackages(list);
 }
 
+// If text is a version of the package, like "a/b-1.2-r1:0::gentoo [1.1]" for
+// "a/b", cut everything after the version and return it
+static char* cutVersion(char* text, const char* name, int binary) {
+    size_t length = strlen(name);
+    if (strncmp(text, name, length) != 0 || text[length] != '-' ||
+        !strchr("0123456789", text[length + 1])) {
+        return NULL;
+    }
+    char* version = text + length + 1;
+    size_t end = strcspn(version, ": ");
+    for (char* p = version; (p = memchr(p, '-', end - (size_t)(p - version)));) {
+        size_t digits = strspn(p + 1 + (p[1] == 'r'), "0123456789");
+        char* next = p + 1 + (p[1] == 'r') + digits;
+        if (digits == 0) return NULL;  // another package with a longer name
+        if (p[1] != 'r') {
+            // The build number of a binary package
+            if (!binary || next != version + end) return NULL;
+            end = (size_t)(p - version);
+            break;
+        }
+        p = next;
+    }
+    version[end] = '\0';
+    return version;
+}
+
+// eix only compares versions. Keep the packages 'upgrade' would really update, as
+// emerge also skips versions that other packages do not accept.
+static void keepPlannedUpdates(PackageList* list) {
+    if (list->count == 0) return;
+    Args args = ARGS("emerge", "--pretend", "--color=n", "--nospinner");
+    addWorldUpdate(&args);
+    char* text;
+    int result = captureAll(args, 1, &text);
+    addArg(&list->buffers, text);
+    if (result != 0) {
+        fprintf(stderr, "Warning: emerge cannot plan the update, so some of these may be held back. "
+                        "See: altpkg upgrade -p\n");
+        return;
+    }
+    PackageList planned = {0};
+    for (char* line; (line = nextField(&text, '\n'));) {
+        // "[ebuild     U  ] a/b-2 [1]"
+        int binary = strncmp(line, "[binary", 7) == 0;
+        char* flags = nextField(&line, ']');
+        if (!line || (!binary && strncmp(flags, "[ebuild", 7) != 0) || !strchr(flags, 'U')) continue;
+        addPackage(&planned, line + strspn(line, " "))->availableFrom = binary ? "binary" : "source";
+    }
+    size_t kept = 0;
+    for (size_t i = 0; i < list->count; i++) {
+        Package package = list->items[i];
+        int found = 0;
+        for (size_t j = 0; j < planned.count; j++) {
+            const Package* update = &planned.items[j];
+            const char* version = cutVersion((char*)update->name, package.name, update->availableFrom[0] == 'b');
+            if (!version) continue;
+            // Of several slots prefer the one eix has chosen
+            int same = list->items[i].available && strcmp(version, list->items[i].available) == 0;
+            if (found && !same) continue;
+            found = 1;
+            package.available = version;
+            package.availableFrom = update->availableFrom;
+        }
+        if (found) list->items[kept++] = package;
+    }
+    list->count = kept;
+    freePackages(&planned);
+}
+
 // search, info and list as JSON
 static int gentooJson(CommandId id, const Options* opts) {
     if (requireTool("eix", "app-portage/eix") != 0) return 1;
@@ -968,7 +1106,45 @@ static int gentooJson(CommandId id, const Options* opts) {
         }
     }
     freePackages(&binaries);
+    if (opts->upgradable) keepPlannedUpdates(&list);
     return printJson(&list, checkEix(result));
+}
+
+static int gentooListUpgradable(void) {
+    if (requireTool("eix", "app-portage/eix") != 0) return 1;
+    setenv("EIX_LIMIT", "0", 1);
+    setenv("EIX_LIMIT_COMPACT", "0", 1);
+    Args args = ARGS("eix", "--nocolor", "--pure-packages", "--only-names");
+    addEixUpgradable(&args);
+    PackageList list = {0};
+    int result;
+    char* text = captureFor(&list, args, &result);
+    for (char* line; (line = nextField(&text, '\n'));) {
+        if (*line) addPackage(&list, line);
+    }
+    result = checkEix(result);
+    size_t newer = list.count;
+    if (newer > 0) {
+        fprintf(stderr, "Asking emerge what it would update...\n");
+        keepPlannedUpdates(&list);
+    }
+    if (list.count > 0) {
+        args = ARGS("eix", "-c");
+        for (size_t i = 0; i < list.count; i++) {
+            if (i > 0) addArg(&args, "-o");
+            addArg(&args, "-e");
+            addArg(&args, list.items[i].name);
+        }
+        result = runEix(args);
+    } else {
+        printf("No updates found.\n");
+        if (result == 0) result = 1;
+    }
+    if (newer > list.count) {
+        fprintf(stderr, "Newer versions that emerge does not install now: %zu\n", newer - list.count);
+    }
+    freePackages(&list);
+    return result;
 }
 
 static int gentooSearch(const Options* opts) {
@@ -996,12 +1172,7 @@ static int gentooInfo(const Options* opts) {
 }
 
 static int gentooList(const Options* opts) {
-    if (opts->upgradable) {
-        if (requireTool("eix", "app-portage/eix") != 0) return 1;
-        Args args = ARGS("eix", "-c");
-        addEixUpgradable(&args);
-        return runEix(args);
-    }
+    if (opts->upgradable) return gentooListUpgradable();
     if (commandExists("eix")) return runEix(ARGS("eix", "-I", "-c"));
     Args all = ARGS("*");
     int result = runEquery("list", &all);
@@ -1395,7 +1566,12 @@ static int runDebian(CommandId id, const Options* opts) {
         case CMD_REMOVE:  return report("Remove", runApt(ARGS("apt", "remove"), opts));
         case CMD_PURGE:   return report("Purge", debianPurge(opts));
         case CMD_UPDATE:  return report("Update", runRoot(ARGS("apt", "update")));
-        case CMD_UPGRADE: return report("Upgrade", runApt(ARGS("apt", "upgrade"), opts));
+        case CMD_UPGRADE:
+            // Keeps the mark of manually installed packages
+            if (opts->names.count > 0) {
+                return report("Upgrade", runApt(ARGS("apt", "install", "--only-upgrade"), opts));
+            }
+            return report("Upgrade", runApt(ARGS("apt", "upgrade"), opts));
         case CMD_SEARCH:  return debianSearch(opts);
         case CMD_INFO:    return runNames(ARGS("apt", "show"), opts);
         case CMD_LIST:
@@ -1454,6 +1630,20 @@ static int archPurge(const Options* opts) {
     }
     freeArgs(&names);
     return result;
+}
+
+// pacman keeps the install reason of packages that are already installed
+static int archUpgradeSome(const Options* opts) {
+    char ignored[16];
+    for (size_t i = 0; i < opts->names.count; i++) {
+        if (capture(ARGS("pacman", "-Q", opts->names.items[i]), ignored, sizeof(ignored)) != 0) {
+            fprintf(stderr, "Error: Package '%s' is not installed.\n", opts->names.items[i]);
+            return 1;
+        }
+    }
+    fprintf(stderr, "Note: Arch does not support partial upgrades. If something breaks, "
+                    "run 'altpkg upgrade' without packages.\n");
+    return report("Upgrade", runPacman("-S", opts, &opts->names));
 }
 
 static int archUpdate(void) {
@@ -1689,6 +1879,7 @@ static int runArch(CommandId id, const Options* opts) {
         case CMD_PURGE:   return report("Purge", archPurge(opts));
         case CMD_UPDATE:  return archUpdate();
         case CMD_UPGRADE:
+            if (opts->names.count > 0) return archUpgradeSome(opts);
             return report("Upgrade", runPacman(opts->pretend ? "-Su" : "-Syu", opts, &opts->names));
         case CMD_SEARCH:  return archSearch(opts);
         case CMD_INFO:    return archInfo(opts->names.items[0]);
@@ -1719,7 +1910,7 @@ static void printHelp(void) {
         "  purge [package...]     Remove packages, their config and unneeded dependencies;\n"
         "                         without a package only the unneeded dependencies\n"
         "  update                 Sync package repositories\n"
-        "  upgrade                Update all installed packages\n"
+        "  upgrade [package...]   Update all installed packages, or only the given ones\n"
         "  search <pattern>       Search for a package\n"
         "  info <package>         Show details of a package\n"
         "  list                   List installed packages\n"
@@ -1781,7 +1972,7 @@ static const Command COMMANDS[] = {
     {"remove", CMD_REMOVE, 1, ANY, 1, "py", "py"},
     {"purge", CMD_PURGE, 0, ANY, 1, "py", "py"},
     {"update", CMD_UPDATE, 0, 0, 0, "", ""},
-    {"upgrade", CMD_UPGRADE, 0, 0, 1, "bBspy", "py"},
+    {"upgrade", CMD_UPGRADE, 0, ANY, 1, "bBspy", "py"},
     {"search", CMD_SEARCH, 1, 1, 0, "idej", "idej"},
     {"info", CMD_INFO, 1, 1, 0, "j", "j"},
     {"list", CMD_LIST, 0, 0, 0, "ju", "ju"},

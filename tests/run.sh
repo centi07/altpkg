@@ -32,6 +32,10 @@ case "$name $*" in
         printf '  [155] mine @\n  [156] moved # (https://m.org)\n'; } ;;
     "portageq envvar PORTAGE_TMPDIR") echo "${TMPDIR_VAR-$FAKE}"; exit 0 ;;
     "portageq envvar PKGDIR") echo "$FAKE/binpkgs"; exit 0 ;;
+    "emerge --pretend --color=n --nospinner --update --deep --newuse @world")
+        printf '%s\n' "" "These are the packages that would be merged, in order:" "" "$PLAN"
+        exit "${PLAN_CODE:-0}" ;;
+    "eix --nocolor --pure-packages --only-names -u") printf "$NEWER" ;;
     "pgrep "*) exit "${PGREP:-1}" ;;
     "eix --print EIX_CACHEFILE") echo "${EIX_DB:-/dev/null}"; exit 0 ;;
 esac
@@ -176,7 +180,17 @@ expect 1 "" remove
 expect 0 "${R}emerge [--ask] [--verbose] [--depclean] [a]$nl${R}emerge [--ask] [--verbose] [--depclean]" purge a
 expect 0 "${R}emerge [--ask] [--verbose] [--depclean]" purge
 expect 0 "${R}emerge [--ask] [--verbose] [--update] [--deep] [--newuse] [@world]" upgrade
-expect 1 "" upgrade a
+mkdir -p "$work/root/var/db/pkg/c/py-3.13" "$work/root/var/db/pkg/c/py-3.14-r1" "$work/root/var/db/pkg/c/py-100x-1"
+echo 3.13 > "$work/root/var/db/pkg/c/py-3.13/SLOT"
+echo 3.14/3.14t > "$work/root/var/db/pkg/c/py-3.14-r1/SLOT"
+echo 0 > "$work/root/var/db/pkg/c/py-100x-1/SLOT"
+some="emerge [--ask] [--verbose] [--update] [--oneshot]"
+expect 0 "$R$some [c/py:3.13] [c/py:3.14]" upgrade c/py
+expect 0 "$R$some [c/py-100x:0] [c/py:3.13] [c/py:3.14]" upgrade c/py-100x py
+expect 0 "emerge [--pretend] [--verbose] [--getbinpkg] [--update] [--oneshot] [c/py-100x:0]" upgrade -pb c/py-100x
+expect 1 "" upgrade c/py c/nope
+says "'c/nope' is not installed"
+expect 1 "" upgrade 'c/*'
 expect 0 "${R}emerge [--sync]$sync_done" update
 
 # exit codes
@@ -228,15 +242,41 @@ says '"installed_from": "source"'
 expect 0 "$eix [-e] [a]" info -j a
 FAIL=eix expect 1 "$eix [a]" search -j a
 upgradable=$(printf '%s' "$format" | sed 's/<bestversion:ALTPKG_VERSION>/<bestslotupgradeversions:ALTPKG_UPGRADE>/')
-expect 0 "eix [--nocolor] [--pure-packages] [--format] [$upgradable] [-u]" list -ju
+updates="eix [--nocolor] [--pure-packages] [--format] [$upgradable] [-u]"
+# only what emerge would update
+expect 1 "$updates" list -ju
 says "[]"
+PLAN='[ebuild  N     ] a/b-2
+[ebuild   R    ] a/c-1
+[ebuild     U  ] a/b-100x-3 [2]
+[binary     U  ] a/b-x-3-1 [2]' expect 1 "$updates" list -ju
+says "[]"
+PLAN='[ebuild     U  ] a/b-1.9-r1:0/1::gentoo [1::gentoo] USE="x"' expect 0 "$updates" list -ju
+says '"available": "1.9-r1", "available_from": "source"'
+PLAN='[binary     U  ] a/b-2-r3-1 [1]' expect 0 "$updates" list -ju
+says '"available": "2-r3", "available_from": "binary"'
+PLAN='[ebuild     U  ] a/b-1.5 [1]
+[binary     U  ] a/b-2-4 [1]
+[ebuild     U  ] a/b-1.6 [1]' expect 0 "$updates" list -ju
+says '"available": "2", "available_from": "binary"'
+PLAN_CODE=1 expect 0 "$updates" list -ju
+says "emerge cannot plan"
+says '"name": "a/c"'
 expect 1 "" files -j a
 without eix
 expect 1 "" list -j
 says "app-portage/eix"
 restore
 unset JSON
-expect 0 "eix [-c] [-u]" list -u
+names="eix [--nocolor] [--pure-packages] [--only-names] [-u]"
+expect 1 "$names" list -u
+says "No updates found"
+NEWER='a/b\na/c\na/d\n' PLAN='[ebuild     U  ] a/b-2 [1]
+[ebuild     U  ] a/d-2 [1]' expect 0 "$names$nl""eix [-c] [-e] [a/b] [-o] [-e] [a/d]" list -u
+says "does not install now: 1"
+NEWER='a/b\n' expect 1 "$names" list -u
+says "No updates found"
+NEWER='a/b\n' PLAN_CODE=1 expect 0 "$names$nl""eix [-c] [-e] [a/b]" list -u
 expect 1 "" search -u a
 without eix
 expect 1 "" list -u
@@ -342,6 +382,7 @@ expect 0 "${R}apt [purge] [--autoremove] [a]" purge a
 expect 0 "${R}apt [autoremove] [--purge]" purge
 expect 0 "${R}apt [update]" update
 expect 0 "${R}apt [upgrade] [-y]" upgrade -y
+expect 0 "${R}apt [install] [--only-upgrade] [a] [b]" upgrade a b
 expect 0 "apt-cache [search] [a]" search a
 expect 0 "apt-cache [search] [a]" search -d a
 expect 0 'apt-cache [search] [--names-only] [^g\+\+$]' search -e g++
@@ -410,6 +451,10 @@ says "No orphaned packages"
 expect 0 "${R}pacman [-Sy]" update
 says "altpkg upgrade"
 expect 0 "${R}pacman [-Syu]" upgrade
+expect 0 "${R}pacman [-S] [aur]" upgrade aur
+says "partial upgrades"
+expect 1 "" upgrade aur b
+says "'b' is not installed"
 expect 0 "pacman [-Su] [--print] [--print-format] [%n %v]" upgrade -p
 expect 0 "pacman [-Ss] [a]" search a
 expect 0 'pacman [-Ss] [^g\+\+$]' search -e g++

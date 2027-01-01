@@ -69,6 +69,8 @@ check 1 "" install jq    # no answer to the prompt
 absent
 check 0 "" install -y jq
 present
+check 0 "" upgrade -y jq
+check 1 "" upgrade jq zzznope < /dev/null
 check 0 "jq" search jq
 check 0 "jq" search -e jq
 check 0 "jq" search -i jq

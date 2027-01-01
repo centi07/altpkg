@@ -89,6 +89,7 @@ altpkg update   # also builds the eix database
 | `purge` (orphans only) | `emerge --depclean` | `apt autoremove --purge` | `pacman -Rns` on `-Qdt` |
 | `update` | `emerge --sync`, `eix-update` if no Portage hook ran it | `apt update` | `pacman -Sy` |
 | `upgrade` | `emerge -uDN @world` | `apt upgrade` | `pacman -Syu` |
+| `upgrade <package>...` | `emerge -u1` | `apt install --only-upgrade` | `pacman -S` |
 | `search <pattern>` | `eix` | `apt-cache search` | `pacman -Ss` |
 | `info <package>` | `eix -ve` | `apt show` | `pacman -Qi` or `-Si` |
 | `list` | `eix -Ic` | `apt list --installed` | `pacman -Q` |
@@ -121,6 +122,8 @@ Good to know:
 - On Arch, run `altpkg upgrade` after `update` and before installing anything:
   partial upgrades are not supported there. `-p` covers repository packages,
   not the AUR.
+- `upgrade <package>...` updates only installed packages, and keeps them marked as
+  they were. On Arch such partial upgrades are not supported and may break things.
 
 Everything after `--` goes straight to the package manager:
 
@@ -201,8 +204,9 @@ every distribution: an array of packages, also for `info`.
 - Everything except `name` and `installed` is `null` if unknown. Debian never
   has a `repository`, and on Arch `search` has a `homepage` only with `-i`.
 - Without matches you get `[]` and a non-zero exit code. Errors go to stderr.
-- With `list --upgradable`, `available` is the newer version. `upgrade` may still
-  skip it, for example if another package needs the old one.
+- With `list --upgradable`, `available` is the newer version. On Gentoo the list has
+  only what `emerge -uDN @world` would update now, without versions held back by
+  other packages. Asking `emerge` can take some time.
 - Gentoo needs `app-portage/eix` for this, and for `--upgradable`.
 
 `altpkg overlay list --json` prints overlays (`-a`: all available):
