@@ -34,7 +34,7 @@ esac
 line=$name
 for arg in "$@"; do line="$line [$arg]"; done
 # altpkg probes some queries with stderr on /dev/null; log only the visible run
-[ /dev/stderr -ef /dev/null ] || echo "$ROOT$line" >> "$log"
+[ /dev/stderr -ef /dev/null ] || printf '%s\n' "$ROOT$line" >> "$log"
 if [ -n "$JSON" ] && [ "$name" != "$FAIL" ]; then
     case "$name $*" in
         eix\ *)
