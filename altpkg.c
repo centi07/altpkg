@@ -23,7 +23,8 @@ typedef enum {
 
 typedef enum {
     CMD_INSTALL, CMD_REMOVE, CMD_PURGE, CMD_UPDATE, CMD_UPGRADE, CMD_SEARCH,
-    CMD_INFO, CMD_LIST, CMD_FILES, CMD_OWNER, CMD_DEPENDS
+    CMD_INFO, CMD_LIST, CMD_FILES, CMD_OWNER, CMD_DEPENDS,
+    CMD_CLEAN
 } CommandId;
 
 // NULL-terminated argument vector for a child process
@@ -52,6 +53,7 @@ typedef struct {
     int exact;
     int all;
     int force;
+    int kernels;
     Args names;  // positional arguments
     Args extra;  // everything after "--", passed on untouched
 } Options;
@@ -66,6 +68,7 @@ static const OptionName OPTION_NAMES[] = {
     {'1', "oneshot"},   {'p', "pretend"},     {'y', "yes"},
     {'i', "installed"}, {'d', "description"}, {'e', "exact"},
     {'a', "all"},       {'f', "force"},
+    {'k', "kernels"},
 };
 
 /* ---------- argument vectors ---------- */
@@ -302,6 +305,7 @@ static void applyOption(Options* opts, char letter) {
         case 'e': opts->exact = 1; break;
         case 'a': opts->all = 1; break;
         case 'f': opts->force = 1; break;
+        case 'k': opts->kernels = 1; break;
     }
 }
 
@@ -354,6 +358,36 @@ static int parseOptions(Options* opts, const char* cmd, const char* allowed, con
         }
     }
     return 0;
+}
+
+/* ---------- cleaning ---------- */
+
+// Only an explicit yes counts; no answer at all means no
+static int confirm(const char* question) {
+    char answer[64];
+    printf("\n%s [y/N] ", question);
+    fflush(stdout);
+    if (!fgets(answer, sizeof(answer), stdin)) {
+        printf("\n");
+        return 0;
+    }
+    answer[strcspn(answer, "\r\n")] = '\0';
+    return strcmp(answer, "y") == 0 || strcmp(answer, "Y") == 0 || strcmp(answer, "yes") == 0;
+}
+
+// The cleaning tools do not ask, so show a preview and ask here (unless -y)
+static int cleanWith(int (*clean)(const Options*), const Options* opts) {
+    if (!opts->pretend && !opts->yes) {
+        Options preview = *opts;
+        preview.pretend = 1;
+        int result = clean(&preview);
+        if (result != 0) return report("Clean", result);
+        if (!confirm("Delete these files?")) {
+            printf("Nothing was deleted.\n");
+            return 1;
+        }
+    }
+    return report("Clean", clean(opts));
 }
 
 /* ---------- Gentoo ---------- */
@@ -458,6 +492,77 @@ static int gentooSync(const Args* names) {
         return 0;
     }
     return updateEixDatabase();
+}
+
+// Cleaning while Portage works would delete files it is using
+static int checkPortageIdle(void) {
+    char pids[256];
+    int result = capture(ARGS("pgrep", "-x", "emerge|ebuild"), pids, sizeof(pids));
+    if (result == 1) return 0;
+    if (result == 0) {
+        fprintf(stderr, "Error: emerge is running. Wait until it finishes, then clean.\n");
+    } else {
+        fprintf(stderr, "Error: Cannot check if emerge is running ('pgrep' failed).\n");
+    }
+    return 1;
+}
+
+// Store the path of a directory from the Portage configuration. Returns 0 on success.
+static int portageDir(const char* variable, char* path, size_t size) {
+    int result = capture(ARGS("portageq", "envvar", variable), path, size);
+    path[strcspn(path, "\n")] = '\0';
+    if (result == 0 && path[0] == '/') return 0;
+    fprintf(stderr, "Error: Cannot read %s from the Portage configuration.\n", variable);
+    return 1;
+}
+
+static int isDirectory(const char* path) {
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+static int gentooClean(const Options* opts) {
+    char tmpdir[4096], pkgdir[4096], build[4200];
+    if (portageDir("PORTAGE_TMPDIR", tmpdir, sizeof(tmpdir)) != 0 ||
+        portageDir("PKGDIR", pkgdir, sizeof(pkgdir)) != 0) {
+        return 1;
+    }
+    // Checked again after the question, which may have been open for long
+    if (!opts->pretend && checkPortageIdle() != 0) return 1;
+
+    // The slash at the end makes find enter the directory if it is a link
+    snprintf(build, sizeof(build), "%s/portage/", tmpdir);
+    int result = 0;
+    if (isDirectory(build)) {
+        printf("Build files in %s\n", build);
+        if (opts->pretend) {
+            run(ARGS("du", "-sh", build));  // fails if some files are not readable
+        } else {
+            result = runRoot(ARGS("find", build, "-xdev", "-mindepth", "1", "-delete"));
+        }
+    }
+
+    const char* tools[] = {"eclean-dist", "eclean-pkg"};
+    for (size_t i = 0; i < 2 && result == 0; i++) {
+        if (i == 1 && !isDirectory(pkgdir)) break;
+        Args args = ARGS(tools[i], "--deep");
+        if (opts->pretend) addArg(&args, "--pretend");
+        result = opts->pretend ? run(args) : runRoot(args);
+    }
+    if (result == 0 && opts->kernels) {
+        // Needs root even for a preview; keeps the running kernel
+        Args args = ARGS("eclean-kernel", "--num", "2");
+        if (opts->pretend) addArg(&args, "--pretend");
+        result = runRoot(args);
+    }
+    return result;
+}
+
+static int gentooCleanCommand(const Options* opts) {
+    if (requireTool("eclean-dist", "app-portage/gentoolkit") != 0) return 1;
+    if (opts->kernels && requireTool("eclean-kernel", "app-admin/eclean-kernel") != 0) return 1;
+    if (!opts->pretend && checkPortageIdle() != 0) return 1;
+    return cleanWith(gentooClean, opts);
 }
 
 // eix exits with 1 both for "no matches" and for a missing database
@@ -681,6 +786,11 @@ static int debianPurge(const Options* opts) {
     return runApt(ARGS("apt", "purge", "--autoremove"), opts);
 }
 
+static int debianClean(const Options* opts) {
+    if (opts->pretend) return run(ARGS("apt-get", "clean", "--simulate"));
+    return runRoot(ARGS("apt-get", "clean"));
+}
+
 static int debianSearch(const Options* opts) {
     const char* text = opts->names.items[0];
     if (opts->installed && opts->description) {
@@ -750,6 +860,7 @@ static int runDebian(CommandId id, const Options* opts) {
         case CMD_LIST:    return run(ARGS("apt", "list", "--installed"));
         case CMD_FILES:   return runNames(ARGS("dpkg", "-L"), opts);
         case CMD_DEPENDS: return runNames(ARGS("apt-cache", "rdepends", "--installed"), opts);
+        case CMD_CLEAN:   return cleanWith(debianClean, opts);
         case CMD_OWNER:
             for (size_t i = 0; i < opts->names.count; i++) {
                 int code = debianOwner(opts->names.items[i]);
@@ -876,6 +987,16 @@ static int archDepends(const Args* names) {
     return result;
 }
 
+// Keep three versions of installed packages and none of the others
+static int archClean(const Options* opts) {
+    if (opts->pretend) {
+        int result = run(ARGS("paccache", "-d"));
+        return result != 0 ? result : run(ARGS("paccache", "-d", "-u", "-k0"));
+    }
+    int result = runRoot(ARGS("paccache", "-r"));
+    return result != 0 ? result : runRoot(ARGS("paccache", "-r", "-u", "-k0"));
+}
+
 static int runArch(CommandId id, const Options* opts) {
     switch (id) {
         case CMD_INSTALL: return report("Install", runPacman("-S", opts, &opts->names));
@@ -890,6 +1011,9 @@ static int runArch(CommandId id, const Options* opts) {
         case CMD_FILES:   return runNames(ARGS("pacman", "-Ql"), opts);
         case CMD_OWNER:   return runNames(ARGS("pacman", "-Qo"), opts);
         case CMD_DEPENDS: return archDepends(&opts->names);
+        case CMD_CLEAN:
+            if (requireTool("paccache", "pacman-contrib") != 0) return 1;
+            return cleanWith(archClean, opts);
     }
     return 1;
 }
@@ -915,12 +1039,14 @@ static void printHelp(void) {
         "  files <package>...     List files installed by a package\n"
         "  owner <file>...        Find the package that owns a file\n"
         "  depends <package>...   List installed packages that depend on a package\n"
+        "  clean                  Delete downloaded packages, sources and build files that\n"
+        "                         are no longer needed; shows them and asks first\n"
         "  version                Display the version of altpkg\n"
         "  help                   Display this help information\n"
         "\n"
         "Options:\n"
-        "  -p, --pretend          Only show what would be done (install, remove, purge, upgrade)\n"
-        "  -y, --yes              Do not ask for confirmation (install, remove, purge, upgrade)\n"
+        "  -p, --pretend          Only show what would be done (install, remove, purge, upgrade, clean)\n"
+        "  -y, --yes              Do not ask for confirmation (install, remove, purge, upgrade, clean)\n"
         "  -1, --oneshot          Install as a dependency, not as an explicit choice (install)\n"
         "  -i, --installed        Only installed packages (search)\n"
         "  -d, --description      Search descriptions too, always on for Debian and Arch (search)\n"
@@ -931,6 +1057,7 @@ static void printHelp(void) {
         "  -b, --bin              Use binary packages when available (install, upgrade)\n"
         "  -B, --bin-only         Use only binary packages (install, upgrade)\n"
         "  -s, --source           Always build from source (install, upgrade)\n"
+        "  -k, --kernels          Also delete old kernels, keep the newest two (clean)\n"
         "  overlay list [-a]      List enabled (-a: all available) overlays\n"
         "  overlay enable <name>...\n"
         "                         Enable and sync overlays from the official list\n"
@@ -970,6 +1097,7 @@ static const Command COMMANDS[] = {
     {"files", CMD_FILES, 1, ANY, 0, "", ""},
     {"owner", CMD_OWNER, 1, ANY, 0, "", ""},
     {"depends", CMD_DEPENDS, 1, ANY, 0, "", ""},
+    {"clean", CMD_CLEAN, 0, 0, 0, "kpy", "py"},
 };
 
 static int runGentoo(CommandId id, const Options* opts) {
@@ -985,6 +1113,7 @@ static int runGentoo(CommandId id, const Options* opts) {
         case CMD_FILES:   return runEquery("files", &opts->names);
         case CMD_OWNER:   return runEquery("belongs", &opts->names);
         case CMD_DEPENDS: return runEquery("depends", &opts->names);
+        case CMD_CLEAN:   return gentooCleanCommand(opts);
     }
     return 1;
 }

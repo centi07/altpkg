@@ -66,10 +66,11 @@ altpkg calls `sudo` or `doas` itself when a command needs root.
 | Distribution | Package | Used for |
 |---|---|---|
 | Gentoo | `app-portage/eix` | `search`, `info`, `list` (slower or limited without it) |
-| Gentoo | `app-portage/gentoolkit` | `files`, `owner`, `depends` |
+| Gentoo | `app-portage/gentoolkit` | `files`, `owner`, `depends`, `clean` |
 | Gentoo | `app-eselect/eselect-repository` | `overlay` |
+| Gentoo | `app-admin/eclean-kernel` | `clean -k` |
 | Arch | `yay` | AUR support; used instead of pacman when installed |
-| Arch | `pacman-contrib` | `depends` |
+| Arch | `pacman-contrib` | `depends`, `clean` |
 
 On Gentoo you can get everything at once:
 
@@ -94,14 +95,15 @@ altpkg update   # also builds the eix database
 | `files <package>...` | `equery files` | `dpkg -L` | `pacman -Ql` |
 | `owner <file>...` | `equery belongs` | `dpkg -S` | `pacman -Qo` |
 | `depends <package>...` | `equery depends` | `apt-cache rdepends` | `pactree -r` |
+| `clean` | `eclean-dist`, `eclean-pkg`, build files | `apt-get clean` | `paccache -r` |
 
 `depends` lists installed packages that depend on the given one.
 `altpkg help` lists every command and option.
 
 | Option | Works with | Effect |
 |---|---|---|
-| `-p`, `--pretend` | `install`, `remove`, `purge`, `upgrade` | Only show what would happen, no root needed |
-| `-y`, `--yes` | `install`, `remove`, `purge`, `upgrade` | Do not ask for confirmation |
+| `-p`, `--pretend` | `install`, `remove`, `purge`, `upgrade`, `clean` | Only show what would happen, no root needed |
+| `-y`, `--yes` | `install`, `remove`, `purge`, `upgrade`, `clean` | Do not ask for confirmation |
 | `-1`, `--oneshot` | `install` | Install as a dependency, so `purge` can clean it up later |
 | `-i`, `--installed` | `search` | Only installed packages |
 | `-d`, `--description` | `search` | Search descriptions too (Debian and Arch always do) |
@@ -143,6 +145,18 @@ Without them, your `make.conf` decides. Binary packages come from the hosts in
 
 `remove` keeps packages that others still need. Modified files in `/etc` are
 protected by Portage and stay in place, even after `purge`.
+
+### Cleaning
+
+`altpkg clean` shows what it would delete and asks before it does:
+
+- leftover build files in `/var/tmp/portage`, also those of failed builds
+- sources and binary packages that no installed package needs. Binary packages
+  you built yourself cannot be downloaded again.
+- with `-k`, `--kernels`: old kernels. The newest two and the running one stay.
+
+It refuses to run while `emerge` is running; `clean -p` always works. Unneeded
+packages are a separate step: `altpkg purge`.
 
 ### Overlays
 

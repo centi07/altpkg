@@ -65,6 +65,9 @@ present
 check 0 "" purge -y      # jq is an orphan now
 absent
 check 0 "" purge -y
+check 0 "" clean -p
+check 1 "Nothing was deleted" clean    # no answer to the prompt
+check 0 "" clean -y
 check $nopkg "" install -y zzznope
 
 echo "$failed failed"

@@ -26,6 +26,9 @@ case "$name $*" in
     "pacman -Q "?*) exit 1 ;;
     "dpkg -S /bin/ls") [ -n "$MERGED" ] && exit 1 ;;
     "apt-cache search "*nope*) exit 0 ;;
+    "portageq envvar PORTAGE_TMPDIR") echo "${TMPDIR_VAR-$FAKE}"; exit 0 ;;
+    "portageq envvar PKGDIR") echo "$FAKE/binpkgs"; exit 0 ;;
+    "pgrep "*) exit "${PGREP:-1}" ;;
     "eix --print EIX_CACHEFILE") echo "${EIX_DB:-/dev/null}"; exit 0 ;;
 esac
 line=$name
@@ -45,7 +48,8 @@ cat > "$work/bin/sudo" <<'STUB'
 ROOT="root:" exec "$@"
 STUB
 chmod +x "$work/stub" "$work/bin/sudo"
-for tool in emerge eix eix-update equery eselect portageq apt apt-cache dpkg pacman pactree; do
+for tool in emerge eix eix-update equery eselect portageq apt apt-cache dpkg pacman pactree \
+    apt-get paccache pgrep du find eclean-dist eclean-pkg eclean-kernel; do
     cp "$work/stub" "$work/bin/$tool"
 done
 
@@ -167,6 +171,41 @@ expect 1 "" overlay nope
 NO_MODULE=1 expect 1 "" overlay list
 says "app-eselect/eselect-repository"
 
+# clean: du and find are fake too, nothing is ever deleted
+export FAKE=$work/fake
+mkdir -p "$FAKE/portage" "$FAKE/binpkgs"
+preview="du [-sh] [$FAKE/portage/]${nl}eclean-dist [--deep] [--pretend]${nl}eclean-pkg [--deep] [--pretend]"
+cleaned="${R}find [$FAKE/portage/] [-xdev] [-mindepth] [1] [-delete]$nl${R}eclean-dist [--deep]$nl${R}eclean-pkg [--deep]"
+expect 0 "$preview" clean -p
+PGREP=0 expect 0 "$preview" clean -p
+expect 0 "$preview$nl${R}eclean-kernel [--num] [2] [--pretend]" clean -pk
+expect 0 "$cleaned" clean -y
+expect 0 "$cleaned$nl${R}eclean-kernel [--num] [2]" clean -y --kernels
+expect 1 "$preview" clean < /dev/null
+says "Nothing was deleted"
+echo n > "$work/no"; echo y > "$work/yes"; echo > "$work/enter"
+expect 1 "$preview" clean < "$work/no"
+expect 1 "$preview" clean < "$work/enter"
+expect 0 "$preview$nl$cleaned" clean < "$work/yes"
+PGREP=0 expect 1 "" clean -y
+says "emerge is running"
+PGREP=0 expect 1 "" clean < "$work/yes"
+PGREP=3 expect 1 "" clean -y
+TMPDIR_VAR= expect 1 "" clean -y
+TMPDIR_VAR=relative expect 1 "" clean -y
+FAIL=eclean-dist expect 1 "du [-sh] [$FAKE/portage/]${nl}eclean-dist [--deep] [--pretend]" clean < "$work/yes"
+rmdir "$FAKE/portage" "$FAKE/binpkgs"
+expect 0 "${R}eclean-dist [--deep]" clean -y
+expect 1 "" clean a
+without eclean-dist eclean-kernel
+expect 1 "" clean -y
+says "app-portage/gentoolkit"
+restore
+without eclean-kernel
+expect 1 "" clean -yk
+says "app-admin/eclean-kernel"
+restore
+
 # missing optional tools
 without eix eix-update equery
 expect 0 "emerge [--search] [a]" search a
@@ -215,6 +254,11 @@ expect 0 "dpkg [-L] [a]" files a
 expect 0 "dpkg [-S] [/bin/ls]" owner /bin/ls
 MERGED=1 expect 0 "dpkg [-S] [/usr/bin/ls]" owner /bin/ls
 expect 0 "apt-cache [rdepends] [--installed] [a]" depends a
+expect 0 "apt-get [clean] [--simulate]" clean -p
+expect 0 "${R}apt-get [clean]" clean -y
+expect 1 "apt-get [clean] [--simulate]" clean < "$work/no"
+expect 1 "" clean -k
+says "only supported on Gentoo"
 expect 1 "" overlay list
 says "only supported on Gentoo"
 expect 1 "" install -b a
@@ -245,6 +289,12 @@ expect 0 "pacman [-Q]" list
 expect 0 "pacman [-Ql] [a]" files a
 expect 0 "pacman [-Qo] [/bin/ls]" owner /bin/ls
 expect 0 "pactree [--reverse] [--depth] [1] [a]" depends a
+expect 0 "paccache [-d]${nl}paccache [-d] [-u] [-k0]" clean -p
+expect 0 "${R}paccache [-r]$nl${R}paccache [-r] [-u] [-k0]" clean -y
+without paccache
+expect 1 "" clean -y
+says "pacman-contrib"
+restore
 without pactree
 expect 1 "" depends a
 says "altpkg install pacman-contrib"
