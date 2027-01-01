@@ -825,17 +825,38 @@ static int gentooSync(const Args* names) {
     return updateEixDatabase();
 }
 
-// Cleaning while Portage works would delete files it is using
-static int checkPortageIdle(void) {
-    char pids[256];
-    int result = capture(ARGS("pgrep", "-x", "emerge|ebuild"), pids, sizeof(pids));
-    if (result == 1) return 0;
-    if (result == 0) {
-        fprintf(stderr, "Error: emerge is running. Wait until it finishes, then clean.\n");
-    } else {
-        fprintf(stderr, "Error: Cannot check if emerge is running ('pgrep' failed).\n");
+// Whether a command line has --pretend or a group of short options with -p
+static int isPretend(const char* command) {
+    for (const char* word = command; (word = strstr(word, " -"));) {
+        word += 2;
+        size_t length = strcspn(word, " ");
+        if (word[0] == '-' ? length == 8 && strncmp(word, "-pretend", 8) == 0
+                           : memchr(word, 'p', length) != NULL) {
+            return 1;
+        }
     }
-    return 1;
+    return 0;
+}
+
+// Cleaning while Portage works would delete files it is using. An emerge that
+// only shows a preview does not count, as 'list --upgradable' runs one.
+static int checkPortageIdle(void) {
+    char* text;
+    int busy = 0, result = captureAll(ARGS("pgrep", "-a", "-x", "emerge|ebuild"), 1, &text);
+    if (result > 1) {
+        fprintf(stderr, "Error: Cannot check if emerge is running ('pgrep' failed).\n");
+        busy = 1;
+    } else if (result == 0) {
+        char* rest = text;
+        for (char* line; (line = nextField(&rest, '\n'));) {
+            if (*line == '\0' || isPretend(line)) continue;
+            if (!busy) fprintf(stderr, "Error: emerge is running. Wait until it finishes, then clean.\n");
+            busy = 1;
+            fprintf(stderr, "  process %s\n", line);
+        }
+    }
+    free(text);
+    return busy;
 }
 
 // Store the path of a directory from the Portage configuration. Returns 0 on success.

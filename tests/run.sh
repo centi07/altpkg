@@ -36,7 +36,7 @@ case "$name $*" in
         printf '%s\n' "" "These are the packages that would be merged, in order:" "" "$PLAN"
         exit "${PLAN_CODE:-0}" ;;
     "eix --nocolor --pure-packages --only-names -u") printf "$NEWER" ;;
-    "pgrep "*) exit "${PGREP:-1}" ;;
+    "pgrep "*) printf '%s\n' "${PROCS-7 python emerge -a x-p --deep}"; exit "${PGREP:-1}" ;;
     "eix --print EIX_CACHEFILE") echo "${EIX_DB:-/dev/null}"; exit 0 ;;
 esac
 line=$name
@@ -331,9 +331,16 @@ expect 1 "$preview" clean < "$work/no"
 expect 1 "$preview" clean < "$work/enter"
 expect 0 "$preview$nl$cleaned" clean < "$work/yes"
 PGREP=0 expect 1 "" clean -y
+says "process 7 python emerge -a x-p --deep"
+PGREP=0 PROCS="7 python emerge --pretend @world
+8 python emerge a" expect 1 "" clean -y
+says "process 8"
 says "emerge is running"
 PGREP=0 expect 1 "" clean < "$work/yes"
 PGREP=3 expect 1 "" clean -y
+# previews do not use the files
+PGREP=0 PROCS="7 python emerge --pretend --color=n @world
+8 python emerge -vp a" expect 0 "$cleaned" clean -y
 TMPDIR_VAR= expect 1 "" clean -y
 TMPDIR_VAR=relative expect 1 "" clean -y
 FAIL=eclean-dist expect 1 "du [-sh] [$FAKE/portage/]${nl}eclean-dist [--deep] [--pretend]" clean < "$work/yes"
