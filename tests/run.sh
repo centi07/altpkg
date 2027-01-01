@@ -811,6 +811,9 @@ NEEDS=$needs expect 1 "" testing -y b
 says "altpkg use"
 count=$((count + 1))
 [ -e "$keywords" ] || [ -e "$useflags" ] && { failed=$((failed + 1)); echo "FAIL: changed without asking"; }
+NEEDS=$needs expect 0 "" use -y b c/d
+says "Install with: altpkg install b c/d"
+rm -r "$useflags" "$keywords"
 NEEDS=$needs expect 0 "" use -y b
 same "## a/b:guru${nl}a/b ~amd64"
 same_use "## a/use:guru${nl}a/use x -y z"

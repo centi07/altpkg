@@ -3041,7 +3041,11 @@ static int gentooNeeds(const Options* opts, int use) {
             result = applyAsRoot(args);
             for (size_t i = 0; i < buffers.count; i++) free((char*)buffers.items[i]);
             freeArgs(&buffers);
-            if (result == 0) printf("Added. Install with: altpkg install %s\n", opts->names.items[0]);
+            if (result == 0) {
+                printf("Added. Install with: altpkg install");
+                for (size_t i = 0; i < opts->names.count; i++) printf(" %s", opts->names.items[i]);
+                printf("\n");
+            }
         } else if (!opts->pretend) {
             printf("Nothing was changed.\n");
             result = 1;
