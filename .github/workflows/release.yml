@@ -1,0 +1,91 @@
+name: Packages
+
+# Builds and tests the packages on every push. A tag like v1.2.3 also
+# publishes them as a GitHub release.
+on:
+  push:
+    branches: [ "main" ]
+    tags: [ "v*" ]
+  pull_request:
+    branches: [ "main" ]
+
+permissions:
+  contents: read
+
+jobs:
+  packages:
+
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Source tarball
+      run: |
+        sh packaging/source.sh
+        version=$(sed -n 's/^#define VERSION "\(.*\)"$/\1/p' altpkg.c)
+        if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+          echo "::error::Tag $GITHUB_REF_NAME does not match VERSION $version in altpkg.c"
+          exit 1
+        fi
+        echo "TARBALL=dist/altpkg-$version.tar.gz" >> "$GITHUB_ENV"
+
+    - name: Gentoo overlay
+      run: sh packaging/gentoo/build.sh "$TARBALL" dist
+
+    - name: Debian package
+      run: |
+        docker run --rm -v "$PWD:/src" -w /src debian:oldstable sh -ec '
+          apt-get update -q
+          apt-get install -qy --no-install-recommends gcc libc6-dev make dpkg-dev
+          sh packaging/debian/build.sh "$1" dist' _ "$TARBALL"
+
+    - name: Arch package
+      run: |
+        docker run --rm -v "$PWD:/src" -w /src archlinux:base-devel \
+          bash packaging/arch/build.sh "$TARBALL" dist
+
+    - name: Install the packages
+      run: |
+        for image in debian:oldstable debian:stable ubuntu:latest; do
+          docker run --rm -v "$PWD/dist:/dist:ro" "$image" sh -ec '
+            apt-get update -q
+            apt-get install -qy --no-install-recommends /dist/*.deb
+            altpkg --version
+            altpkg owner /usr/bin/altpkg
+            altpkg purge -y altpkg'
+        done
+        docker run --rm -v "$PWD/dist:/dist:ro" archlinux:latest sh -ec '
+          pacman -U --noconfirm /dist/*.pkg.tar.zst
+          altpkg --version
+          altpkg owner /usr/bin/altpkg
+          altpkg purge -y altpkg'
+
+    - uses: actions/upload-artifact@v4
+      with:
+        name: packages
+        path: dist/
+        if-no-files-found: error
+
+  release:
+
+    if: github.ref_type == 'tag'
+    needs: packages
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+    - uses: actions/download-artifact@v4
+      with:
+        name: packages
+        path: dist
+
+    - name: Publish
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        cd dist
+        sha256sum -- * > SHA256SUMS
+        gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+          --verify-tag --generate-notes -- *

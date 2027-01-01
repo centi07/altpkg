@@ -249,6 +249,8 @@ fi
 export ALTPKG_DISTRO=other
 expect 1 "" update
 expect 0 "" help
+expect 0 "" --version
+says "altpkg "
 expect 1 ""
 
 echo "$count checks, $failed failed"

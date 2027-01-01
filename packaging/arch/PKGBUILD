@@ -1,0 +1,31 @@
+# @VERSION@ and @SHA256@ are filled in by build.sh
+pkgname=altpkg
+pkgver=@VERSION@
+pkgrel=1
+pkgdesc='Universal package manager wrapper for Arch, Debian/Ubuntu and Gentoo'
+arch=('x86_64' 'aarch64')
+url='https://github.com/centi07/altpkg'
+license=('MIT')
+depends=('glibc' 'pacman')
+optdepends=('sudo: run commands that need root'
+            'opendoas: alternative to sudo'
+            'pacman-contrib: depends command'
+            'yay: AUR support')
+options=('!debug')
+source=("$url/releases/download/v$pkgver/$pkgname-$pkgver.tar.gz")
+sha256sums=('@SHA256@')
+
+build() {
+    make -C "$pkgname-$pkgver"
+}
+
+check() {
+    make -C "$pkgname-$pkgver" check
+}
+
+package() {
+    cd "$pkgname-$pkgver"
+    make DESTDIR="$pkgdir" install
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+    install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+}

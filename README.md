@@ -17,6 +17,35 @@ altpkg upgrade -p                      # preview a full system upgrade
 
 ## Installation
 
+Packages for 64-bit x86 are on the
+[releases page](https://github.com/centi07/altpkg/releases/latest). Download the
+one for your distribution and run the command in the same directory.
+
+**Debian 12 or newer, Ubuntu 22.04 or newer**
+
+```sh
+sudo apt install ./altpkg_*_amd64.deb
+```
+
+**Arch Linux**
+
+```sh
+sudo pacman -U altpkg-*-x86_64.pkg.tar.zst
+```
+
+**Gentoo** (a small overlay with an ebuild, also for arm64)
+
+```sh
+sudo tar xf altpkg-*-gentoo-overlay.tar.gz -C /var/db/repos
+printf '[altpkg]\nlocation = /var/db/repos/altpkg\n' | sudo tee /etc/portage/repos.conf/altpkg.conf
+sudo emerge --ask app-portage/altpkg
+```
+
+To update, download the new package and repeat the command. On Gentoo, unpack
+the new overlay and run `emerge` again.
+
+### From source
+
 You need a C compiler and make.
 
 ```sh
@@ -148,6 +177,14 @@ system changes and they work on any distribution.
 `tests/smoke.sh` runs altpkg against the real apt or pacman. It installs and
 removes packages, so use it only in a throwaway container. CI runs it on Debian,
 Ubuntu and Arch.
+
+### Releasing
+
+1. Change `VERSION` in `altpkg.c` and commit.
+2. Push a matching tag: `git tag v1.2.3 && git push origin v1.2.3`
+
+GitHub Actions then builds the packages from `packaging/`, installs them in
+containers as a test, and publishes them as a release with checksums.
 
 ## License
 

@@ -10,6 +10,9 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+// Release tags (v1.2.3) must match this
+#define VERSION "1.0.0"
+
 // Enum for supported distributions
 typedef enum {
     DISTRO_UNKNOWN,
@@ -882,6 +885,7 @@ static void printHelp(void) {
         "  files <package>...     List files installed by a package\n"
         "  owner <file>...        Find the package that owns a file\n"
         "  depends <package>...   List installed packages that depend on a package\n"
+        "  version                Display the version of altpkg\n"
         "  help                   Display this help information\n"
         "\n"
         "Options:\n"
@@ -990,6 +994,11 @@ int main(int argc, char* argv[]) {
     const char* cmd = argv[1];
     if (strcmp(cmd, "help") == 0 || strcmp(cmd, "--help") == 0 || strcmp(cmd, "-h") == 0) {
         printHelp();
+        return 0;
+    }
+
+    if (strcmp(cmd, "version") == 0 || strcmp(cmd, "--version") == 0) {
+        printf("altpkg %s\n", VERSION);
         return 0;
     }
 
