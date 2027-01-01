@@ -33,6 +33,9 @@ case "$name $*" in
     "portageq envvar PORTAGE_TMPDIR") echo "${TMPDIR_VAR-$FAKE}"; exit 0 ;;
     "portageq envvar PKGDIR") echo "$FAKE/binpkgs"; exit 0 ;;
     "emerge --pretend --color=n --nospinner --update --deep --newuse @world")
+        [ -z "$PLANS" ] || echo x >> "$PLANS"
+        [ -z "$DURING" ] || /bin/touch "$DURING"
+        [ -z "$HANG" ] || { echo $$ > "$HANG"; exec /bin/sleep 30; }
         printf '%s\n' "" "These are the packages that would be merged, in order:" "" "$PLAN"
         exit "${PLAN_CODE:-0}" ;;
     "eix --nocolor --pure-packages --only-names -u") printf "$NEWER" ;;
@@ -107,6 +110,7 @@ mkdir -p "$work/root/var/db/pkg/a/b-2" "$work/root/var/db/pkg/a/b-1" "$work/root
 touch "$work/root/var/db/pkg/a/b-2/BINPKGMD5"
 printf 'ARCH: amd64\n\nCPV: a/b-2\nUSE: x\n\nCPV: a/d-1\n' > "$work/root/var/cache/edb/binhost/e.org/x/Packages"
 export ALTPKG_ROOT="$work/root"
+export XDG_CACHE_HOME=/nonexistent  # nothing is kept, except in the tests of that
 for tool in emerge eix eix-update equery eselect portageq apt apt-cache dpkg pacman pactree \
     dpkg-query apt-get paccache pgrep du find eclean-dist eclean-pkg eclean-kernel; do
     cp "$work/stub" "$work/bin/$tool"
@@ -289,6 +293,80 @@ NEWER='a/b\n' expect 1 "$names" list -u
 says "No updates found"
 NEWER='a/b\n' PLAN_CODE=1 expect 0 "$names$nl""eix [-c] [-e] [a/b]" list -u
 expect 1 "" search -u a
+
+# the plan is kept until something changes
+mkdir -p "$work/cache" "$work/root/etc/portage/package.use" "$work/root/etc/portage/gnupg" "$work/root/var/lib/portage"
+echo x > "$work/eix.db"
+touch "$work/root/var/lib/portage/world"
+# plans <number> <what>: emerge was asked that many times since the last check
+plans() {
+    count=$((count + 1))
+    asked=$(grep -c x "$work/plans" 2> /dev/null)
+    : > "$work/plans"
+    [ "${asked:-0}" = "$1" ] && return
+    failed=$((failed + 1))
+    echo "FAIL: emerge was asked ${asked:-0} times, expected $1: $2"
+}
+shown="${nl}eix [-c] [-e] [a/b]"
+kept() {
+    NEWER='a/b\n' PLANS=$work/plans XDG_CACHE_HOME=$work/cache EIX_DB=$work/eix.db \
+        PLAN="${1-[ebuild     U  ] a/b-2 [1]}" expect "${2:-0}" "$names${3-$shown}" list -u
+}
+kept
+plans 1 "the first time"
+kept "other"
+plans 0 "nothing has changed"
+for change in etc/portage/make.conf etc/portage/package.use/new var/lib/portage/world var/db/pkg var/db/pkg/a; do
+    touch "$work/root/$change"
+    kept
+    plans 1 "$change"
+done
+rm "$work/root/etc/portage/package.use/new"
+kept
+plans 1 "a removed file"
+echo y >> "$work/eix.db"
+kept
+plans 1 "the eix database"
+USE=x kept
+plans 1 "USE"
+kept
+plans 1 "USE again"
+touch "$work/root/etc/portage/gnupg"
+echo > "$work/root/etc/portage/gnupg/a"
+kept
+plans 0 "keys"
+touch -d "2 days ago" "$work/cache/altpkg/updates"
+kept
+plans 1 "an old plan"
+echo broken > "$work/cache/altpkg/updates"
+kept
+plans 1 "a broken file"
+touch "$work/root/var/db/pkg/a"
+DURING=$work/root/var/db/pkg/a kept
+kept
+plans 2 "a change while emerge was planning"
+touch "$work/root/var/db/pkg/a"
+PLAN_CODE=1 kept
+PLAN_CODE=1 kept
+plans 2 "failed plans"
+kept "" 1 ""
+kept "" 1 ""
+plans 1 "a plan without updates"
+count=$((count + 1))
+[ "$(ls -A "$work/cache/altpkg")" = updates ] || { failed=$((failed + 1)); echo "FAIL: files left in the cache"; }
+
+# a killed altpkg takes its emerge with it
+NEWER='a/b\n' HANG=$work/hang PATH=$work/bin "$altpkg" list -u > /dev/null 2>&1 &
+waiting=$!
+i=0
+while [ ! -s "$work/hang" ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+kill -9 $waiting
+wait $waiting 2> /dev/null
+i=0
+while kill -0 "$(cat "$work/hang")" 2> /dev/null && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+count=$((count + 1))
+[ -s "$work/hang" ] && [ $i -lt 50 ] || { failed=$((failed + 1)); echo "FAIL: emerge is still running"; }
+
 without eix
 expect 1 "" list -u
 says "app-portage/eix"

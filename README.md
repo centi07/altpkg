@@ -207,7 +207,8 @@ every distribution: an array of packages, also for `info`.
 - Without matches you get `[]` and a non-zero exit code. Errors go to stderr.
 - With `list --upgradable`, `available` is the newer version. On Gentoo the list has
   only what `emerge -uDN @world` would update now, without versions held back by
-  other packages. Asking `emerge` can take some time.
+  other packages. Asking `emerge` can take some time, so the answer is kept in
+  `~/.cache/altpkg` until the packages, the repositories or the configuration change.
 - Gentoo needs `app-portage/eix` for this, and for `--upgradable`.
 
 `altpkg overlay list --json` prints overlays (`-a`: all available):

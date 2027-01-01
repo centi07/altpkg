@@ -8,8 +8,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 // Release tags (v1.2.3) must match this
@@ -223,8 +225,9 @@ static int runRoot(Args args) {
 }
 
 // Run a command and store its whole stdout in a new string, which the caller
-// frees. Its stderr stays visible unless quiet is set. Frees args.
-static int captureAll(Args args, int quiet, char** output) {
+// frees. Its stderr stays visible unless quiet is set. With tied set, the command
+// ends if altpkg is killed. Frees args.
+static int captureTied(Args args, int quiet, int tied, char** output) {
     int fds[2];
     size_t used = 0, capacity = 4096;
     char* text = malloc(capacity);
@@ -239,8 +242,12 @@ static int captureAll(Args args, int quiet, char** output) {
         return 1;
     }
     fflush(NULL);
-    pid_t pid = fork();
+    pid_t parent = getpid(), pid = fork();
     if (pid == 0) {
+        if (tied) {
+            prctl(PR_SET_PDEATHSIG, SIGTERM);
+            if (getppid() != parent) _exit(1);  // killed before that
+        }
         int null = quiet ? open("/dev/null", O_WRONLY) : -1;
         if (null >= 0) dup2(null, STDERR_FILENO);
         dup2(fds[1], STDOUT_FILENO);
@@ -271,6 +278,10 @@ static int captureAll(Args args, int quiet, char** output) {
     close(fds[0]);
     freeArgs(&args);
     return result;
+}
+
+static int captureAll(Args args, int quiet, char** output) {
+    return captureTied(args, quiet, 0, output);
 }
 
 // Run a command with no visible output and store its stdout (truncated to size).
@@ -1135,14 +1146,140 @@ static char* cutVersion(char* text, const char* name, int binary) {
     return version;
 }
 
-// eix only compares versions. Keep the packages 'upgrade' would really update, as
-// emerge also skips versions that other packages do not accept.
-static void keepPlannedUpdates(PackageList* list) {
-    if (list->count == 0) return;
+// Add data to a hash (FNV-1a)
+static void addHash(unsigned long long* hash, const void* data, size_t size) {
+    const unsigned char* bytes = data;
+    for (size_t i = 0; i < size; i++) *hash = (*hash ^ bytes[i]) * 1099511628211ULL;
+}
+
+// Sum up the names, sizes and times of a file or directory and, down to a depth,
+// of everything in it. The order of the entries does not matter.
+static unsigned long long hashFiles(const char* path, int depth) {
+    struct stat st;
+    unsigned long long hash = 14695981039346656037ULL;
+    addHash(&hash, path, strlen(path));
+    if (stat(path, &st) != 0) return hash;
+    long long values[] = {(long long)st.st_ino, (long long)st.st_size, (long long)st.st_mtim.tv_sec,
+                          (long long)st.st_mtim.tv_nsec};
+    addHash(&hash, values, sizeof(values));
+    DIR* dir = depth > 0 && S_ISDIR(st.st_mode) ? opendir(path) : NULL;
+    if (!dir) return hash;
+    for (struct dirent* entry; (entry = readdir(dir));) {
+        char file[4096];
+        // Portage's own keys do not matter for a plan
+        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0 ||
+            strcmp(entry->d_name, "gnupg") == 0) {
+            continue;
+        }
+        int length = snprintf(file, sizeof(file), "%s/%s", path, entry->d_name);
+        if (length > 0 && (size_t)length < sizeof(file)) hash += hashFiles(file, depth - 1);
+    }
+    closedir(dir);
+    return hash;
+}
+
+// A value that changes with everything a plan of emerge depends on: the
+// repositories (eix reads them after a sync), the installed packages (Portage
+// touches their directories for this), the configuration and the world file.
+static unsigned long long updateState(void) {
+    static const struct {
+        const char* path;
+        int depth;
+    } FILES[] = {{"/var/db/pkg", 1}, {"/etc/portage", 6}, {"/var/lib/portage/world", 0}, {"/var/lib/portage/world_sets", 0}};
+    static const char* const VARIABLES[] = {"USE", "ACCEPT_KEYWORDS", "ACCEPT_LICENSE", "FEATURES", "EMERGE_DEFAULT_OPTS"};
+    unsigned long long state = 14695981039346656037ULL;
+    char path[4096];
+    addHash(&state, VERSION, sizeof(VERSION));
+    for (size_t i = 0; i < sizeof(VARIABLES) / sizeof(VARIABLES[0]); i++) {
+        const char* value = getenv(VARIABLES[i]);
+        if (value) addHash(&state, value, strlen(value));
+        addHash(&state, "", 1);
+    }
+    for (size_t i = 0; i < sizeof(FILES) / sizeof(FILES[0]); i++) {
+        if (systemPath(path, sizeof(path), FILES[i].path)) state += hashFiles(path, FILES[i].depth);
+    }
+    if (eixDatabasePath(path, sizeof(path)) == 0) state += hashFiles(path, 0);
+    return state;
+}
+
+// Path of the file with the last plan. Returns 0 if there is no place for it: it
+// must belong to this user, as root may have the home directory of another one.
+static int planPath(char* path, size_t size) {
+    const char* cache = getenv("XDG_CACHE_HOME");
+    const char* home = getenv("HOME");
+    struct stat st;
+    int length = cache && cache[0] == '/' ? snprintf(path, size, "%s", cache)
+                 : home && home[0] == '/' ? snprintf(path, size, "%s/.cache", home)
+                                          : -1;
+    if (length <= 0 || (size_t)length + 32 > size) return 0;
+    if (stat(path, &st) != 0 || st.st_uid != geteuid()) return 0;
+    strcat(path, "/altpkg");
+    mkdir(path, 0700);
+    if (lstat(path, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != geteuid()) return 0;
+    strcat(path, "/updates");
+    return 1;
+}
+
+// The stored plan, or NULL if anything has changed since. It also expires after a
+// day, for changes nobody told us about. The caller frees it.
+static char* readPlan(const char* path, unsigned long long state) {
+    struct stat st;
+    time_t now = time(NULL);
+    if (stat(path, &st) != 0 || st.st_mtime > now || now - st.st_mtime > 24 * 60 * 60) return NULL;
+    FILE* stream = fopen(path, "r");
+    if (!stream) return NULL;
+    unsigned long long stored;
+    char* text = malloc((size_t)st.st_size + 1);
+    if (text && fscanf(stream, "%llx", &stored) == 1 && stored == state) {
+        text[fread(text, 1, (size_t)st.st_size, stream)] = '\0';
+    } else {
+        free(text);
+        text = NULL;
+    }
+    fclose(stream);
+    return text;
+}
+
+// Failures do not matter: then the next call asks emerge again
+static void writePlan(const char* path, unsigned long long state, const char* plan) {
+    char temporary[4128];
+    snprintf(temporary, sizeof(temporary), "%s.XXXXXX", path);
+    int fd = mkstemp(temporary);
+    if (fd < 0) return;
+    FILE* stream = fdopen(fd, "w");
+    if (!stream) {
+        close(fd);
+        unlink(temporary);
+        return;
+    }
+    int failed = fprintf(stream, "%llx\n%s", state, plan) < 0;
+    failed |= fclose(stream) != 0;
+    if (failed || rename(temporary, path) != 0) unlink(temporary);
+}
+
+// What emerge would do to update the system. This takes long, so the plan is kept
+// until something changes. Returns the exit code; the caller frees the plan.
+static int planUpdate(char** plan, int talk) {
+    char path[4096];
+    int stored = planPath(path, sizeof(path));
+    unsigned long long state = stored ? updateState() : 0;
+    if (stored && (*plan = readPlan(path, state))) return 0;
+
+    if (talk) fprintf(stderr, "Asking emerge what it would update...\n");
     Args args = ARGS("emerge", "--pretend", "--color=n", "--nospinner");
     addWorldUpdate(&args);
+    int result = captureTied(args, 1, 1, plan);
+    // Not if something has changed meanwhile
+    if (result == 0 && stored && updateState() == state) writePlan(path, state, *plan);
+    return result;
+}
+
+// eix only compares versions. Keep the packages 'upgrade' would really update, as
+// emerge also skips versions that other packages do not accept.
+static void keepPlannedUpdates(PackageList* list, int talk) {
+    if (list->count == 0) return;
     char* text;
-    int result = captureAll(args, 1, &text);
+    int result = planUpdate(&text, talk);
     addArg(&list->buffers, text);
     if (result != 0) {
         fprintf(stderr, "Warning: emerge cannot plan the update, so some of these may be held back. "
@@ -1228,7 +1365,7 @@ static int gentooJson(CommandId id, const Options* opts) {
         }
     }
     freePackages(&binaries);
-    if (opts->upgradable) keepPlannedUpdates(&list);
+    if (opts->upgradable) keepPlannedUpdates(&list, 0);
     return printJson(&list, checkEix(result));
 }
 
@@ -1246,10 +1383,7 @@ static int gentooListUpgradable(void) {
     }
     result = checkEix(result);
     size_t newer = list.count;
-    if (newer > 0) {
-        fprintf(stderr, "Asking emerge what it would update...\n");
-        keepPlannedUpdates(&list);
-    }
+    keepPlannedUpdates(&list, 1);
     if (list.count > 0) {
         args = ARGS("eix", "-c");
         for (size_t i = 0; i < list.count; i++) {
