@@ -20,6 +20,7 @@ case "$name $*" in
         if [ -e "$log.dropped" ]; then echo "gentoo guru"; else echo "gentoo guru x"; fi
         exit 0 ;;
     "eselect repository disable "*|"eselect repository remove "*) : > "$log.dropped" ;;
+    "emerge --ask --verbose --depclean gone/x") /bin/rm "$GONE" ;;  # altpkg removes itself
     "emerge --sync"*) [ -z "$HOOK" ] || echo updated >> "$EIX_DB" ;;  # like eix-postsync
     "eselect modules has repository") exit "${NO_MODULE:-0}" ;;
     "pacman -Qdtq") printf "$ORPHANS"; exit 0 ;;
@@ -81,6 +82,7 @@ case "$name $*" in
     "emerge --pretend --verbose --color=n --nospinner --nodeps "*) printf '%s\n' "$FLAGS" ;;
     "emerge --pretend --verbose --color=n --nospinner --binpkg-respect-use=y "*)
         cat "$PORTAGE_CONFIGROOT/etc/portage/package.use/packages" > "$log.tried"
+        [ -z "$HANG" ] || { echo $$ > "$HANG"; exec /bin/sleep 30; }
         printf '%s\n' "$FLAGS"; [ -n "$FLAGS" ] || FAIL=emerge ;;
     "equery --quiet --no-color depends c/two") printf 'x/one-1.2-r3\n * text\nx/b-c-3\n' ;;
     "eix --print EIX_CACHEFILE") echo "${EIX_DB:-/dev/null}"; exit 0 ;;
@@ -713,6 +715,29 @@ prints '  {"name": "c/f", "version": "2", "repository": "gentoo", "action": "upd
 file_is "$before"
 count=$((count + 1)); [ "$(cat "$log.tried")" = "## c${nl}c/f loc new # why${nl}${nl}## d${nl}d/f glob VIDEO_CARDS: loc" ] || { failed=$((failed + 1)); echo "FAIL: tried:"; cat "$log.tried"; }
 count=$((count + 1)); [ -z "$(ls -A "$TMPDIR")" ] || { failed=$((failed + 1)); echo "FAIL: trial is left"; }
+# also after a signal, which ends emerge too
+rm -f "$work/hang"
+HANG=$work/hang PATH=$work/bin "$altpkg" use apply --json --use c/f new > /dev/null 2>&1 &
+waiting=$!
+i=0
+while [ ! -s "$work/hang" ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+kill $waiting
+wait $waiting 2> /dev/null
+code=$?
+count=$((count + 1))
+if [ $code != 143 ] || [ ! -s "$work/hang" ] || kill -0 "$(cat "$work/hang")" 2> /dev/null || [ -n "$(ls -A "$TMPDIR")" ]; then
+    failed=$((failed + 1)); echo "FAIL: a signal ($code) leaves emerge or the trial"
+fi
+# without a temporary directory nothing else is deleted: the path is cut after 2047 characters
+long=$work/long part=$(printf '%0100d' 0)
+while [ ${#long} -lt 1900 ]; do long=$long/$part; done
+long=$long/$(printf "%0$((2046 - ${#long}))d" 0)
+mkdir -p "$long" "${long}longer"
+: > "$long/mine"
+TMPDIR=${long}longer expect 1 "" use apply --json --use c/f new
+says "Cannot create a temporary configuration"
+count=$((count + 1)); [ ${#long} = 2047 ] && [ -e "$long/mine" ] || { failed=$((failed + 1)); echo "FAIL: deleted a file of somebody else"; }
+rm -r "$work/long"
 TRIED=1 FLAGS= expect 1 "emerge [--pretend] [--verbose] [--color=n] [--nospinner] [--binpkg-respect-use=y] [--oneshot] [c/f]" use apply --json --use c/f new
 says "emerge cannot install this"
 expect 0 "" use apply --reset d/f glob loc
@@ -1156,6 +1181,36 @@ a/one -foo # why
 
 ## n
 n/new x"
+# either both files or none
+cp "$useflags/packages" "$work/before"
+if [ "$(id -u)" != 0 ]; then  # root may write everywhere
+    chmod 555 "$useflags"
+    expect 1 "" use apply --testing n/new --use n/new y
+    chmod 755 "$useflags"
+    says "Cannot write"
+    count=$((count + 1))
+    [ ! -s "$keywords/packages" ] && cmp "$work/before" "$useflags/packages" && [ "$(ls -A "$keywords" "$useflags" | grep -c altpkg)" = 0 ] \
+        || { failed=$((failed + 1)); echo "FAIL: only one file was written"; }
+fi
+# a later file that says the opposite
+mkdir -p "$useflags/zz/inner"
+printf 'n/new late -off VIDEO_CARDS: -* intel # -x\nn/other -x\n' > "$useflags/steam"
+echo 'n/new -deep' > "$useflags/zz/inner/file"
+echo 'n/new -x' | tee "$useflags/mine" "$useflags/zz/.hidden" > "$useflags/zz/old~"
+expect 1 "" use apply n/new -late
+says "package.use/steam says the opposite"
+expect 1 "" use apply --testing n/new --use n/new off
+expect 1 "" use apply n/new deep
+says "package.use/zz/inner/file says the opposite"
+expect 1 "" use apply n/new video_cards_amd
+expect 1 "" use apply --json --use n/new deep
+count=$((count + 1))
+[ ! -s "$keywords/packages" ] && cmp "$work/before" "$useflags/packages" || { failed=$((failed + 1)); echo "FAIL: changed in spite of a later file"; }
+expect 0 "" use apply n/new x late -off -deep video_cards_intel
+NEEDS="The following USE changes are necessary to proceed:$nl>=n/new-1 deep$nl" MERGES='[ebuild  N     ] n/new-1::gentoo' expect 1 "" use -j n/new
+says "package.use/zz/inner/file says the opposite"
+rm -r "$useflags/steam" "$useflags/zz" "$useflags/mine"
+cp "$work/before" "$useflags/packages"
 mkdir -p "$work/root/var/db/pkg/a/one-1"
 expect 0 "" use list --json
 prints '  {"name": "a/grub", "use": "-branding GRUB_PLATFORMS: -* efi-64", "group": "a", "installed": false},
@@ -1329,6 +1384,19 @@ rm -r "$keywords" "$useflags" "$work/root/var/db/pkg/a/one-1"
 mkdir -p "$keywords"
 rm -r "$work/root/etc/portage" "$work/root/var/db/pkg/a" "$work/root/var/db/pkg/b" "$work/root/var/db/pkg/d"
 
+# altpkg can still remove its own entries after it was removed
+mkdir -p "$keywords"
+echo 'gone/x ~amd64' > "$keywords/packages"
+cp "$altpkg" "$work/gone"
+echo y > "$work/answer"
+real=$altpkg altpkg=$work/gone
+GONE=$work/gone expect 0 "${R}emerge [--ask] [--verbose] [--depclean] [gone/x]" remove gone/x < "$work/answer"
+altpkg=$real
+says "Removed."
+count=$((count + 1))
+[ ! -e "$work/gone" ] && [ ! -s "$keywords/packages" ] || { failed=$((failed + 1)); echo "FAIL: the entry of altpkg is left"; }
+rm -r "$work/root/etc/portage"
+
 # settings
 conf=$work/root/etc/altpkg/altpkg.conf gui=$work/root/etc/altpkg/gui/gui.conf
 expect 0 "" settings
@@ -1358,6 +1426,14 @@ if [ "$(id -u)" != 0 ]; then  # root needs neither
     expect 1 "" install a
     says "'doas' not found"
 fi
+# the rest of a very long line is no setting
+{ printf '# %01021dclean_kernels = yes\nkeep_kernels = 4\nx = 1\n' 0; } > "$work/long.conf"
+mv "$conf" "$work/short.conf"; mv "$work/long.conf" "$conf"
+expect 0 "" settings
+says "clean_kernels = no"
+says "keep_kernels = 4 "
+says "line 3: unknown setting"
+mv "$work/short.conf" "$conf"
 cp "$conf" "$work/before"
 for bad in packages packages= packages=x "packages=auto binary" keep_kernels=0 keep_kernels=21 keep_kernels=1x \
     keep_kernels=-1 keep_kernels=99999999999 =1 x=1 language=pl "aur=yes

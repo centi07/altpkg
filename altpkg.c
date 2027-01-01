@@ -233,8 +233,13 @@ static void loadSettings(void) {
         char path[4096], line[1024];
         FILE* stream = systemPath(path, sizeof(path), SETTING_FILES[file]) ? fopen(path, "r") : NULL;
         if (!stream) continue;
-        for (int number = 1; fgets(line, sizeof(line), stream); number++) {
+        int complete = 1;
+        for (int number = 0; fgets(line, sizeof(line), stream);) {
             size_t key, keyLength, value, valueLength;
+            const int rest = !complete;  // of a very long line
+            complete = strchr(line, '\n') != NULL;
+            if (rest) continue;
+            number++;
             int found = splitSetting(line, &key, &keyLength, &value, &valueLength);
             if (found == 0) continue;
             if (found < 0) {
@@ -376,10 +381,50 @@ static int runSelfAsRoot(Args args) {
         return 1;
     }
     self[length] = '\0';
+    // It may just have been removed or updated. Then take the new one, or what still runs.
+    static const char deleted[] = " (deleted)";
+    const size_t end = (size_t)length - (sizeof(deleted) - 1);
+    if ((size_t)length >= sizeof(deleted) && strcmp(self + end, deleted) == 0 && !isExecutable(self)) {
+        self[end] = '\0';
+        if (!isExecutable(self)) snprintf(self, sizeof(self), "/proc/%ld/exe", (long)getpid());
+    }
     Args full = ARGS(self);
     addAll(&full, &args);
     freeArgs(&args);
     return runRoot(full);
+}
+
+// While there is a temporary configuration, these signals only end the running command, so
+// that it can be removed. See createTrial and removeTrial.
+static const int STOP_SIGNALS[] = {SIGINT, SIGTERM, SIGHUP};
+#define STOP_COUNT (sizeof(STOP_SIGNALS) / sizeof(STOP_SIGNALS[0]))
+static struct sigaction stopActions[STOP_COUNT];  // what they did before
+static int stopsLater;
+static volatile sig_atomic_t stopSignal, stopChild;
+
+static void stopLater(int number) {
+    const int error = errno;
+    stopSignal = number;
+    if (stopChild > 0) kill((pid_t)stopChild, SIGTERM);
+    errno = error;
+}
+
+static void holdSignals(void) {
+    struct sigaction action;
+    memset(&action, 0, sizeof(action));
+    action.sa_handler = stopLater;
+    sigemptyset(&action.sa_mask);
+    stopSignal = 0;
+    for (size_t i = 0; i < STOP_COUNT; i++) {
+        sigaction(STOP_SIGNALS[i], NULL, &stopActions[i]);
+        if (stopActions[i].sa_handler != SIG_IGN) sigaction(STOP_SIGNALS[i], &action, NULL);
+    }
+    stopsLater = 1;
+}
+
+static void restoreSignals(void) {
+    for (size_t i = 0; stopsLater && i < STOP_COUNT; i++) sigaction(STOP_SIGNALS[i], &stopActions[i], NULL);
+    stopsLater = 0;
 }
 
 // Run a command and store its whole stdout in a new string, which the caller
@@ -402,6 +447,8 @@ static int captureTied(Args args, int quiet, int tied, char** output) {
     fflush(NULL);
     pid_t parent = getpid(), pid = fork();
     if (pid == 0) {
+        restoreSignals();
+        if (stopSignal) _exit(128 + stopSignal);
         if (tied) {
             prctl(PR_SET_PDEATHSIG, SIGTERM);
             if (getppid() != parent) _exit(1);  // killed before that
@@ -417,6 +464,8 @@ static int captureTied(Args args, int quiet, int tied, char** output) {
     close(fds[1]);
     int result = 1;
     if (pid > 0) {
+        stopChild = pid;
+        if (stopSignal) kill(pid, SIGTERM);  // it came before that
         ssize_t got;
         while ((got = read(fds[0], text + used, capacity - used - 1)) > 0 ||
                (got < 0 && errno == EINTR)) {
@@ -433,6 +482,7 @@ static int captureTied(Args args, int quiet, int tied, char** output) {
         text[used] = '\0';
         *output = text;
         result = waitFor(pid);
+        stopChild = 0;
     }
     close(fds[0]);
     freeArgs(&args);
@@ -2284,6 +2334,17 @@ static int mentionsFlag(const Args* flags, const char* word, size_t length) {
     return 0;
 }
 
+// " flag -other"
+static char* joinFlags(const Args* flags) {
+    char* text = makeText("");
+    for (size_t i = 0; i < flags->count; i++) {
+        char* longer = makeText("%s %s", text, flags->items[i]);
+        free(text);
+        text = longer;
+    }
+    return text;
+}
+
 // Set these flags for the package. The last line for it wins in Portage, so they go
 // there and replace their opposite. The other flags stay.
 static int addUseFlags(Args* lines, const char* package, const Args* flags) {
@@ -2291,12 +2352,7 @@ static int addUseFlags(Args* lines, const char* package, const Args* flags) {
     for (size_t i = 0; i < lines->count; i++) {
         if (entryOf(lines->items[i], package)) last = i;
     }
-    char* wanted = makeText("");
-    for (size_t i = 0; i < flags->count; i++) {
-        char* longer = makeText("%s %s", wanted, flags->items[i]);
-        free(wanted);
-        wanted = longer;
-    }
+    char* wanted = joinFlags(flags);
     if (last == lines->count) {
         addEntry(lines, package, makeText("%s%s", package, wanted));
         free(wanted);
@@ -2456,6 +2512,7 @@ typedef struct {
     struct stat st;
     int exists;
     int changed;
+    char temporary[4200], backup[4210];  // while it is saved, or empty
 } OpenFile;
 
 static int openPackageFile(PackageFile file, OpenFile* open) {
@@ -2479,23 +2536,58 @@ static int openPackageFile(PackageFile file, OpenFile* open) {
     return 0;
 }
 
-static int savePackageFile(const OpenFile* open) {
-    char directory[4096], temporary[4200];
+// Write the lines into a new file next to the real one
+static int prepareFile(OpenFile* open) {
+    char directory[4096];
     snprintf(directory, sizeof(directory), "%.*s", (int)(strrchr(open->path, '/') - open->path), open->path);
     umask(022);
     mkdir(directory, 0755);  // may exist
     // Portage ignores files that start with a dot
-    snprintf(temporary, sizeof(temporary), "%s/.altpkg.XXXXXX", directory);
-    int fd = mkstemp(temporary);
+    snprintf(open->temporary, sizeof(open->temporary), "%s/.altpkg.XXXXXX", directory);
+    int fd = mkstemp(open->temporary);
     FILE* out = fd >= 0 ? fdopen(fd, "w") : NULL;
     for (size_t i = 0; out && i < open->lines.count; i++) fprintf(out, "%s\n", open->lines.items[i]);
     int failed = !out || fflush(out) != 0 || fchmod(fd, open->exists ? open->st.st_mode & 07777 : 0644) != 0 ||
                  (open->exists && fchown(fd, open->st.st_uid, open->st.st_gid) != 0);
     if (out) failed |= fclose(out) != 0;
-    if (!failed && rename(temporary, open->path) == 0) return 0;
+    if (!failed) return 0;
     fprintf(stderr, "Error: Cannot write %s: %s\n", open->path, strerror(errno));
-    if (fd >= 0) unlink(temporary);
+    if (fd >= 0) unlink(open->temporary);
+    open->temporary[0] = '\0';
     return 1;
+}
+
+// Save all changed files, or none of them
+static int savePackageFiles(OpenFile* files, int count) {
+    int result = 0, saved = 0;
+    for (int i = 0; i < count && result == 0; i++) {
+        if (files[i].changed) result = prepareFile(&files[i]);
+    }
+    for (; saved < count && result == 0; saved++) {
+        OpenFile* file = &files[saved];
+        if (!file->changed) continue;
+        // The old one stays until all others are in their place too
+        snprintf(file->backup, sizeof(file->backup), "%s.old", file->temporary);
+        if (!file->exists || link(file->path, file->backup) != 0) file->backup[0] = '\0';
+        if (rename(file->temporary, file->path) == 0) {
+            file->temporary[0] = '\0';
+            continue;
+        }
+        fprintf(stderr, "Error: Cannot write %s: %s\n", file->path, strerror(errno));
+        result = 1;
+        break;
+    }
+    for (int i = 0; i < count; i++) {
+        OpenFile* file = &files[i];
+        if (file->temporary[0]) unlink(file->temporary);
+        if (result != 0 && i < saved && file->changed &&
+            (file->backup[0] ? rename(file->backup, file->path) : file->exists ? -1 : unlink(file->path)) != 0) {
+            fprintf(stderr, "Error: %s is changed already.\n", file->path);
+        } else if (file->backup[0]) {
+            unlink(file->backup);
+        }
+    }
+    return result;
 }
 
 static int isRepositoryName(const char* name) {
@@ -2507,6 +2599,98 @@ static int isUseFlag(const char* flag) {
     flag += *flag == '-';
     return *flag && !strchr("-+_@", *flag) &&
            strspn(flag, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+_@-") == strlen(flag);
+}
+
+// Whether the line turns the flag on (1) or off (-1), or 0. Also knows "GROUP: x" for group_x.
+static int flagInLine(const char* line, const char* package, const char* flag) {
+    const char* rest = entryOf(line, package);
+    char* group = makeText("");
+    int state = 0;
+    while (rest && *(rest += strspn(rest, " \t\r")) && *rest != '#') {
+        const size_t length = strcspn(rest, " \t\r#");
+        const int off = *rest == '-';
+        char* word = makeText("%.*s", (int)length - off, rest + off);
+        rest += length;
+        if (!off && word[length - 1] == ':') {
+            free(group);
+            word[length - 1] = '\0';
+            for (char* c = word; *c; c++) *c = *c >= 'A' && *c <= 'Z' ? (char)(*c - 'A' + 'a') : *c;
+            group = makeText("%s_", word);
+        } else {
+            const size_t start = strlen(group);
+            const int meant = strncmp(flag, group, start) == 0 && strcmp(flag + start, word) == 0;
+            if (meant || (off && strcmp(word, "*") == 0 && strncmp(flag, group, start) == 0)) state = off ? -1 : 1;
+        }
+        free(word);
+    }
+    free(group);
+    return state;
+}
+
+// What a file, or the files in a directory, say last about the flag. Portage reads them sorted
+// by name. With 'after' only those that come later. The caller frees where, the file.
+static void flagInFiles(const char* path, const char* after, const char* package, const char* flag, int depth,
+                        int* state, char** where) {
+    struct stat st;
+    if (stat(path, &st) != 0) return;
+    if (!S_ISDIR(st.st_mode)) {
+        char* text = S_ISREG(st.st_mode) ? readText(path) : NULL;
+        char* rest = text;
+        for (char* line; (line = nextField(&rest, '\n'));) {
+            const int found = flagInLine(line, package, flag);
+            if (found == 0) continue;
+            *state = found;
+            free(*where);
+            *where = makeText("%s", path);
+        }
+        free(text);
+        return;
+    }
+    Args names = {0};
+    DIR* dir = depth > 0 ? opendir(path) : NULL;
+    for (struct dirent* entry; dir && (entry = readdir(dir));) {
+        const char* name = entry->d_name;
+        if (*name == '.' || name[strlen(name) - 1] == '~' || (after && strcmp(name, after) <= 0)) continue;
+        addArg(&names, makeText("%s", name));
+    }
+    if (dir) closedir(dir);
+    if (names.count > 1) qsort(names.items, names.count, sizeof(*names.items), compareTexts);
+    for (size_t i = 0; i < names.count; i++) {
+        char* inside = makeText("%s/%s", path, names.items[i]);
+        flagInFiles(inside, NULL, package, flag, depth - 1, state, where);
+        free(inside);
+        free((char*)names.items[i]);
+    }
+    freeArgs(&names);
+}
+
+// Flags in 'packages' do nothing if a later file of package.use says the opposite. Returns 1
+// after an error message if that is so for one of these, like "x -y".
+static int checkLaterFiles(const char* package, const char* flags) {
+    char directory[4096];
+    struct stat st;
+    if (!systemPath(directory, sizeof(directory), "/etc/portage/package.use") || stat(directory, &st) != 0 ||
+        !S_ISDIR(st.st_mode)) {
+        return 0;
+    }
+    int result = 0;
+    char* text = makeText("%s", flags);
+    char* rest = text;
+    for (char* flag; (flag = nextField(&rest, ' '));) {
+        if (!*flag) continue;
+        const int off = *flag == '-';
+        int state = 0;
+        char* where = NULL;
+        flagInFiles(directory, "packages", package, flag + off, 8, &state, &where);
+        if (state == (off ? 1 : -1)) {
+            fprintf(stderr, "Error: %s needs '%s', but %s says the opposite, and Portage reads that file last. "
+                            "Change it there first. Nothing was changed.\n", package, flag, where);
+            result = 1;
+        }
+        free(where);
+    }
+    free(text);
+    return result;
 }
 
 static int testingKeyword(char* keyword, size_t size) {
@@ -2577,6 +2761,9 @@ static int applyEntries(PackageFile file, char** argv) {
             } else if (file == FILE_USE && resetting) {
                 files[file].changed |= resetUseFlags(&files[file].lines, name, &flags);
             } else if (file == FILE_USE) {
+                char* wanted = joinFlags(&flags);
+                result = checkLaterFiles(name, wanted);
+                free(wanted);
                 files[file].changed |= addUseFlags(&files[file].lines, name, &flags);
             } else {
                 if (!*keyword) result = testingKeyword(keyword, sizeof(keyword));
@@ -2597,8 +2784,8 @@ static int applyEntries(PackageFile file, char** argv) {
     }
     for (size_t i = 0; i < packages.count; i++) free((char*)packages.items[i]);
     freeArgs(&packages);
+    if (!trying && result == 0) result = savePackageFiles(files, PACKAGE_FILES);
     for (int i = 0; i < PACKAGE_FILES; i++) {
-        if (!trying && result == 0 && files[i].changed) result = savePackageFile(&files[i]);
         for (size_t j = 0; j < files[i].lines.count; j++) free((char*)files[i].lines.items[j]);
         freeArgs(&files[i].lines);
     }
@@ -2906,12 +3093,15 @@ static int readProposals(ChangeList* list, const char* output, int use) {
 }
 
 // Create a directory that looks like the configuration of Portage, with links to the real
-// one and a file of our own in the directories for package.accept_keywords and package.use
+// one and a file of our own in the directories for package.accept_keywords and package.use.
+// Call removeTrial in any case. The name in root is empty if there is no directory.
 static int createTrial(char* root, size_t size) {
     const char* temporary = getenv("TMPDIR");
     char path[4096], real[4096], link[4200];
+    holdSignals();
     if (snprintf(root, size, "%s/altpkg.XXXXXX", temporary && *temporary == '/' ? temporary : "/tmp") >= (int)size ||
         !mkdtemp(root)) {
+        root[0] = '\0';
         return 1;
     }
     snprintf(path, sizeof(path), "%s/etc", root);
@@ -2952,11 +3142,11 @@ static int createTrial(char* root, size_t size) {
     return failed;
 }
 
-// Removes only links and our own files and directories
+// Removes only links and our own files and directories. Ends altpkg if a signal wanted that.
 static void removeTrial(const char* root) {
     static const char* const DIRECTORIES[] = {"/etc/portage/package.accept_keywords", "/etc/portage/package.use",
                                               "/etc/portage", "/etc", ""};
-    for (size_t i = 0; i < sizeof(DIRECTORIES) / sizeof(DIRECTORIES[0]); i++) {
+    for (size_t i = 0; *root && i < sizeof(DIRECTORIES) / sizeof(DIRECTORIES[0]); i++) {
         char* path = makeText("%s%s", root, DIRECTORIES[i]);
         DIR* dir = opendir(path);
         for (struct dirent* entry; dir && (entry = readdir(dir));) {
@@ -2969,6 +3159,8 @@ static void removeTrial(const char* root) {
         rmdir(path);
         free(path);
     }
+    restoreSignals();
+    if (stopSignal) raise(stopSignal);
 }
 
 static int writeTrial(const char* root, const ChangeList* list) {
@@ -3042,7 +3234,7 @@ static int neededChanges(ChangeList* list, const Options* opts, int use) {
         setenv("PORTAGE_CONFIGROOT", configuration, 1);
         code = captureAll(args, 2, &output);
         setOrUnset("PORTAGE_CONFIGROOT", saved);
-        if (code == 0) break;
+        if (code == 0 || stopSignal) break;
         found = round < 20 ? readProposals(list, output, use) : 0;
         if (found == 0) fprintf(stderr, "%s\nError: emerge cannot install this.\n", output);
         result = found <= 0 || writeTrial(root, list);
@@ -3061,6 +3253,9 @@ static int neededChanges(ChangeList* list, const Options* opts, int use) {
             list->items[count++] = list->items[i];
         }
         list->count = needed ? count : 0;
+        for (size_t i = 0; i < list->count; i++) {
+            if (list->items[i].use) result |= checkLaterFiles(list->items[i].name, list->items[i].use);
+        }
     }
     free(output);
     return result;
@@ -3086,7 +3281,7 @@ static int tryEntries(OpenFile* files, const Args* packages) {
         OpenFile trial = files[file];
         trial.exists = 0;
         snprintf(trial.path, sizeof(trial.path), "%s/etc/portage/%s/packages", root, PACKAGE_FILE_NAMES[file]);
-        result = savePackageFile(&trial);
+        result = savePackageFiles(&trial, 1);
     }
     if (result != 0) {
         fprintf(stderr, "Error: Cannot create a temporary configuration.\n");

@@ -258,6 +258,9 @@ stay. Testing versions that are needed too are accepted at the same time. `-p`, 
 `use list` and `use remove <package>...` work like those of `testing`; `use remove` takes
 out all lines of the package. Licenses and masked packages are still up to you.
 
+Portage reads the files in `package.use` sorted by name. If one after `packages` says the
+opposite for the same package, altpkg names that file and changes nothing.
+
 `use flags <package>` shows all USE flags of a package with their descriptions: `+` is on and
 `-` is off, as emerge would use them now. In altpkg-gui they can be changed there.
 
