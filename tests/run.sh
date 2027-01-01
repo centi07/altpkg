@@ -45,7 +45,9 @@ case "$name $*" in
     "portageq repositories_configuration /") [ -z "$NO_REPOS" ] || exit 1
         printf '[DEFAULT]\nmain-repo = gentoo\n\n[gentoo]\nauto-sync = yes\nlocation = /repos/gentoo\n\n[x]\nlocation = /repos/x\n'; exit 0 ;;
     "portageq envvar ARCH") echo "${ARCH_VAR-amd64}"; exit 0 ;;
-    "emerge --pretend --color=n --nospinner --autounmask=y --autounmask-write=n --oneshot "*)
+    "portageq envvar EMERGE_DEFAULT_OPTS") printf '%s\n' "$OPTS_VAR"; exit 0 ;;
+    "emerge --pretend --verbose --color=n --nospinner --autounmask=y --autounmask-write=n --autounmask-backtrack=y --oneshot "*)
+        printf '%s\n' "${EMERGE_DEFAULT_OPTS-unset}" > "$log.opts"
         printf '%s\n' "$NEEDS"; [ -z "$EMERGE_FAILS" ]; exit $? ;;
     "portageq envvar CONFIG_PROTECT") printf '%s\n' "${PROTECT-/etc /usr/share/nope}"; exit 0 ;;
     "find "*._cfg*) exec "$(PATH=/usr/bin:/bin command -v find)" "$@" ;;
@@ -552,15 +554,14 @@ same() {  # <wanted content>
     cat "$keywords/packages"
 }
 expect 0 "" testing apply games-fps/x
-same "## games-fps${nl}games-fps/x ~amd64"
-expect 0 "" testing apply games-rpg/y games-fps/x2 games-fps/x
-same "## games-fps${nl}games-fps/x ~amd64${nl}games-fps/x2 ~amd64$nl${nl}## games-rpg${nl}games-rpg/y ~amd64"
+same "## games-fps/x${nl}games-fps/x ~amd64"
+expect 0 "" testing apply games-rpg/y::guru games-fps/x
+same "## games-fps/x${nl}games-fps/x ~amd64$nl${nl}## games-rpg/y:guru${nl}games-rpg/y ~amd64"
 mine="# mine$nl${nl}## my games$nl*/*::x ~amd64${nl}a/one   ~amd64 # why${nl}a/two${nl}a/three **$nl${nl}## dev-x  ${nl}dev-x/a ~amd64${nl}## next"
 printf '%s' "$mine" > "$keywords/packages"  # without a newline at the end
 chmod 640 "$keywords/packages"
 expect 0 "" testing apply a/one a/two a/three dev-x/b
-same "$(printf '%s' "$mine" | sed 's|^dev-x/a.*|&\
-dev-x/b ~amd64|')$nl$nl## a${nl}a/three ~amd64"
+same "$mine$nl$nl## a/three${nl}a/three ~amd64$nl$nl## dev-x/b${nl}dev-x/b ~amd64"
 count=$((count + 1))
 [ "$(stat -c %a "$keywords/packages")$(ls -A "$keywords")" = 640packages ] || { failed=$((failed + 1)); echo "FAIL: mode or files"; }
 ARCH_VAR=arm64 expect 0 "" testing apply dev-x/a
@@ -579,7 +580,7 @@ rm -r "$keywords"
 echo "a/b ~amd64" > "$keywords"
 expect 0 "" testing apply c/d
 count=$((count + 1))
-printf 'a/b ~amd64\n\n## c\nc/d ~amd64\n' | cmp - "$keywords" || failed=$((failed + 1))
+printf 'a/b ~amd64\n\n## c/d\nc/d ~amd64\n' | cmp - "$keywords" || failed=$((failed + 1))
 rm "$keywords"
 pretend="emerge [--pretend] [--color=n] [--nospinner] [--autounmask=y] [--autounmask-write=n] [--oneshot]"
 needs="[ebuild  N    ~] a/b-1.2-r3
@@ -601,7 +602,7 @@ says "Nothing was changed."
 count=$((count + 1))
 [ -e "$keywords" ] && { failed=$((failed + 1)); echo "FAIL: changed without asking"; }
 NEEDS=$needs expect 0 "" testing -y b
-same "## a${nl}a/b ~amd64$nl$nl## dev-c${nl}dev-c/lib-2d ~amd64"
+same "## a/b${nl}a/b ~amd64$nl$nl## dev-c/lib-2d${nl}dev-c/lib-2d ~amd64"
 for what in USE mask license; do
     NEEDS="$needs$nl${nl}The following $what changes are necessary to proceed:$nl>=x/y-1 abi_x86_32" expect 1 "" testing -j b
     says ">=x/y-1 abi_x86_32"
@@ -688,6 +689,172 @@ same "# mine
 
 ## c
 # a note"
+# USE flags
+useflags=$work/root/etc/portage/package.use
+same_use() {  # <wanted content>
+    count=$((count + 1))
+    printf '%s\n' "$1" | cmp - "$useflags/packages" && return
+    failed=$((failed + 1))
+    cat "$useflags/packages"
+}
+rm -rf "$keywords" "$useflags"
+expect 0 "" use apply a/b::guru x -y A_b+c c/d abi_x86_32
+same_use "## a/b:guru${nl}a/b x -y A_b+c$nl${nl}## c/d${nl}c/d abi_x86_32"
+expect 0 "" use apply a/b::guru y c/d abi_x86_32
+same_use "## a/b:guru${nl}a/b x A_b+c y$nl${nl}## c/d${nl}c/d abi_x86_32"
+mine="## grub_platforms
+a/grub -branding GRUB_PLATFORMS: -* efi-64
+## all
+*/* x
+a/one foo # why
+a/two  -foo  bar
+a/two baz -qux # last
+>=a/two-1 old"
+printf '%s\n' "$mine" > "$useflags/packages"
+expect 0 "" use apply a/grub themes a/one -foo a/two qux foo baz
+same_use "## grub_platforms
+a/grub -branding GRUB_PLATFORMS: -* efi-64
+a/grub themes
+## all
+*/* x
+a/one -foo # why
+a/two  -foo  bar
+a/two qux foo baz # last
+>=a/two-1 old"
+cp "$useflags/packages" "$work/before"
+expect 1 "" use apply
+expect 1 "" use apply a/b
+for bad in "x y" "*" "-*" "--x" "X:" "a${nl}b" "#x"; do expect 1 "" use apply good/one x a/b "$bad"; done
+for bad in a/b:: a/b::-x "a/b::x y" "a/b::x${nl}y"; do expect 1 "" use apply "$bad" x; done
+expect 1 "" use remove a/one a/three
+expect 1 "" use apply --remove a/one --testing a/one
+count=$((count + 1))
+cmp "$work/before" "$useflags/packages" || failed=$((failed + 1))  # all or nothing
+# both files at once
+expect 0 "" use apply --testing n/new::guru --use n/new::guru x
+same "## n/new:guru${nl}n/new ~amd64"
+expect 0 "" use apply --remove --use a/two '>=a/two-1' --testing n/new
+says_not "Error"
+count=$((count + 1))
+[ -s "$keywords/packages" ] && { failed=$((failed + 1)); echo "FAIL: keyword is still there"; }
+same_use "## grub_platforms
+a/grub -branding GRUB_PLATFORMS: -* efi-64
+a/grub themes
+## all
+*/* x
+a/one -foo # why
+
+## n/new:guru
+n/new x"
+mkdir -p "$work/root/var/db/pkg/a/one-1"
+expect 0 "" use list --json
+prints '  {"name": "a/grub", "use": "-branding GRUB_PLATFORMS: -* efi-64", "group": "a", "installed": false},
+  {"name": "a/grub", "use": "themes", "group": "a", "installed": false},
+  {"name": "*/*", "use": "x", "group": null, "installed": null},
+  {"name": "a/one", "use": "-foo", "group": "a", "installed": true},
+  {"name": "n/new", "use": "x", "group": "n", "installed": false}'
+expect 0 "" use remove n/new a/grub
+says "Nothing was uninstalled"
+same_use "## grub_platforms
+## all
+*/* x
+a/one -foo # why"
+# what emerge asks for
+rm -r "$useflags" "$keywords"
+needs="[binary   R    ] a/lib-1.2-r3-4:0/1::gentoo  USE=\"x*\"
+[ebuild   R    ] a/use-2_p1:3::guru  USE=\"x* -y*\"
+[binary  N     ] a/other-1-1::gentoo
+[ebuild  N    ~] a/b-1.2-r3::guru
+
+The following keyword changes are necessary to proceed:
+ (see \"package.accept_keywords\" in the portage(5) man page for more details)
+# required by a/b (argument)
+=a/b-1.2-r3 ~amd64
+
+The following USE changes are necessary to proceed:
+ (see \"package.use\" in the portage(5) man page for more details)
+# required by a/b-1.2-r3::guru
+>=a/use-2_p1:3 x -y
+# required by a/b-1.2-r3::guru
+=a/use-1 z x"
+export EMERGE_FAILS=1
+NEEDS=$needs expect 0 "" use -j b
+prints '  {"name": "a/b", "version": "1.2-r3", "repository": "guru", "keyword": "~amd64", "use": null, "rebuild": false, "source": "source"},
+  {"name": "a/use", "version": "2_p1", "repository": "guru", "keyword": null, "use": "x -y z", "rebuild": true, "source": "source"},
+  {"name": "a/lib", "version": "1.2-r3", "repository": "gentoo", "keyword": null, "use": null, "rebuild": true, "source": "binary"}'
+NEEDS=$needs expect 0 "" use -p b
+says "a/use x -y z"
+says "a/use-2_p1  (built from source)"
+says "a/lib-1.2-r3  (binary package)"
+NEEDS=$needs expect 1 "" use b < /dev/null
+says "Nothing was changed."
+NEEDS=$needs expect 1 "" testing -y b
+says "altpkg use"
+count=$((count + 1))
+[ -e "$keywords" ] || [ -e "$useflags" ] && { failed=$((failed + 1)); echo "FAIL: changed without asking"; }
+NEEDS=$needs expect 0 "" use -y b
+same "## a/b:guru${nl}a/b ~amd64"
+same_use "## a/use:guru${nl}a/use x -y z"
+for problem in "  The following REQUIRED_USE flag constraints are unsatisfied:" 'emerge: there are no ebuilds to satisfy "x/y".' \
+    "section of the Gentoo Linux x86 Handbook (architecture is irrelevant):"; do
+    NEEDS="$needs$nl$nl$problem" expect 1 "" use -y b
+    says "emerge cannot install this"
+done
+NEEDS="$needs$nl${nl}The following license changes are necessary to proceed:$nl>=x/y-1 z" expect 1 "" use -y b
+says ">=x/y-1 z"
+unset EMERGE_FAILS
+NEEDS="[ebuild   R    ] a/b-1" expect 0 "" use b
+says "Nothing to add"
+# only 'yes' hides what emerge needs
+respects() {  # <EMERGE_DEFAULT_OPTS> <what emerge gets>
+    NEEDS= OPTS_VAR=$1 expect 0 "" use -j b
+    count=$((count + 1))
+    [ "$(cat "$log.opts")" = "$2" ] || { failed=$((failed + 1)); echo "FAIL: options '$1' became '$(cat "$log.opts")'"; }
+}
+respects "--jobs=4 --binpkg-respect-use=y --load-average=20" "--jobs=4 --load-average=20"
+respects "--binpkg-respect-use y -k" "-k"
+respects "--binpkg-respect-use --jobs=4" "--jobs=4"
+respects "--jobs=4 --binpkg-respect-use=n" unset
+respects "--binpkg-respect-use n" unset
+respects "--binpkg-respect-user-patches=y" unset
+respects "" unset
+
+# entries of removed packages
+printf 'x/gone ~amd64\nx/gone-2 ~amd64\n~y/gone-1.2 ~amd64\na/one ~amd64\n' > "$keywords/packages"
+printf 'x/gone a b\nx/gone c\nx/stays d\n' > "$useflags/packages"
+removes() {  # <answer> <altpkg arguments...>
+    answer=$1
+    shift
+    printf '%s\n' "$answer" > "$work/answer"
+    expect 0 "$asked" "$@" < "$work/answer"
+}
+asked="${R}emerge [--ask] [--verbose] [--depclean] [one]"
+removes y remove one
+says_not "still there"  # it is still installed
+asked="${R}emerge [--ask] [--verbose] [--depclean] [gone]"
+removes n remove gone
+says "x/gone ~amd64"
+says "x/gone a b"
+says "~y/gone-1.2 ~amd64"
+says_not "gone-2"
+says_not "stays"
+says "They stay."
+asked="${R}emerge [--ask=n] [--verbose] [--depclean] [x/gone]"
+expect 0 "$asked" remove -y x/gone
+says_not "still there"
+asked="emerge [--pretend] [--verbose] [--depclean] [x/gone]"
+expect 0 "$asked" remove -p x/gone
+says_not "still there"
+asked="${R}emerge [--ask] [--verbose] [--depclean] [x/gone]"
+removes y remove x/gone
+says "Removed."
+same "x/gone-2 ~amd64${nl}~y/gone-1.2 ~amd64${nl}a/one ~amd64"
+same_use "x/stays d"
+FAIL=emerge expect 1 "$asked" remove x/gone
+says_not "still there"
+rm -r "$keywords" "$useflags" "$work/root/var/db/pkg/a/one-1"
+
+mkdir -p "$keywords"
 rm -r "$work/root/etc/portage" "$work/root/var/db/pkg/a" "$work/root/var/db/pkg/b" "$work/root/var/db/pkg/d"
 
 # settings

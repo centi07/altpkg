@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <glob.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -30,7 +31,7 @@ typedef enum {
 typedef enum {
     CMD_INSTALL, CMD_REMOVE, CMD_PURGE, CMD_UPDATE, CMD_UPGRADE, CMD_SEARCH,
     CMD_INFO, CMD_LIST, CMD_FILES, CMD_OWNER, CMD_DEPENDS,
-    CMD_CLEAN, CMD_CONFIG, CMD_CATEGORY, CMD_TESTING
+    CMD_CLEAN, CMD_CONFIG, CMD_CATEGORY, CMD_TESTING, CMD_USE
 } CommandId;
 
 // NULL-terminated argument vector for a child process
@@ -1087,11 +1088,20 @@ static int gentooDepclean(const Options* opts, const Args* names) {
     return runEmerge(opts, args);
 }
 
+static void offerCleanup(const Options* opts);
+
 static int gentooPurge(const Options* opts) {
     int result = 0;
     if (opts->names.count > 0) result = gentooDepclean(opts, &opts->names);
     if (result == 0) result = gentooDepclean(opts, NULL);
+    if (result == 0 && opts->names.count > 0) offerCleanup(opts);
     return report("Purge", result);
+}
+
+static int gentooRemove(const Options* opts) {
+    int result = gentooDepclean(opts, &opts->names);
+    if (result == 0) offerCleanup(opts);
+    return report("Remove", result);
 }
 
 static int updateEixDatabase(void) {
@@ -2064,74 +2074,42 @@ static int isPackageName(const char* name) {
            !strchr(slash + 1, '/');
 }
 
-// The file for new keywords: 'packages', if package.accept_keywords is a directory
-static int keywordsPath(char* path, size_t size) {
-    if (!systemPath(path, size, "/etc/portage/package.accept_keywords")) return 0;
+// The files that say what Portage may use, for single packages
+typedef enum { FILE_KEYWORDS, FILE_USE, PACKAGE_FILES } PackageFile;
+static const char* const PACKAGE_FILE_NAMES[] = {"package.accept_keywords", "package.use"};
+
+// The file for new entries: 'packages', if it is a directory
+static int packageFilePath(PackageFile file, char* path, size_t size) {
+    char name[128];
+    snprintf(name, sizeof(name), "/etc/portage/%s", PACKAGE_FILE_NAMES[file]);
+    if (!systemPath(path, size, name)) return 0;
     struct stat st;
     if (stat(path, &st) == 0 && !S_ISDIR(st.st_mode)) return 1;
-    return systemPath(path, size, "/etc/portage/package.accept_keywords/packages");
+    strcat(name, "/packages");
+    return systemPath(path, size, name);
+}
+
+// Like sprintf, into a new string
+static char* makeText(const char* format, ...) {
+    va_list args;
+    va_start(args, format);
+    int length = vsnprintf(NULL, 0, format, args);
+    va_end(args);
+    char* text = length < 0 ? NULL : malloc((size_t)length + 1);
+    if (!text) {
+        fprintf(stderr, "Error: Out of memory.\n");
+        exit(1);
+    }
+    va_start(args, format);
+    vsnprintf(text, (size_t)length + 1, format, args);
+    va_end(args);
+    return text;
 }
 
 static void insertLine(Args* lines, size_t index, char* line) {
     addArg(lines, line);
     memmove(&lines->items[index + 1], &lines->items[index], (lines->count - 1 - index) * sizeof(*lines->items));
     lines->items[index] = line;
-}
-
-// Whether a line of the file already accepts the keyword for the package
-static int acceptsKeyword(const char* line, const char* package, const char* keyword) {
-    char text[1024];
-    snprintf(text, sizeof(text), "%.*s", (int)strcspn(line, "#"), line);
-    char* rest = text + strspn(text, " \t");
-    size_t length = strcspn(rest, " \t");
-    if (length != strlen(package) || strncmp(rest, package, length) != 0) return 0;
-    rest += length;
-    // Without a keyword Portage takes the testing one
-    return rest[strspn(rest, " \t")] == '\0' || containsWord(rest, keyword);
-}
-
-// Add "category/name keyword" to the section "## category", or to a new one at the
-// end. Everything else stays as it is.
-static void addKeyword(Args* lines, const char* package, const char* keyword) {
-    for (size_t i = 0; i < lines->count; i++) {
-        if (acceptsKeyword(lines->items[i], package, keyword)) return;
-    }
-    char* line = malloc(strlen(package) + strlen(keyword) + 2);
-    char* heading = malloc(strlen(package) + 4);
-    if (!line || !heading) {
-        fprintf(stderr, "Error: Out of memory.\n");
-        exit(1);
-    }
-    sprintf(line, "%s %s", package, keyword);
-    sprintf(heading, "## %.*s", (int)strcspn(package, "/"), package);
-    size_t i = 0;
-    while (i < lines->count) {
-        const char* text = lines->items[i];
-        size_t length = strlen(heading);
-        if (strncmp(text, heading, length) == 0 && text[length + strspn(text + length, " \t")] == '\0') break;
-        i++;
-    }
-    if (i < lines->count) {
-        free(heading);
-        i++;
-        while (i < lines->count && lines->items[i][strspn(lines->items[i], " \t")] != '\0' &&
-               strncmp(lines->items[i], "##", 2) != 0) {
-            i++;
-        }
-        insertLine(lines, i, line);
-        return;
-    }
-    if (lines->count > 0 && *lines->items[lines->count - 1]) addArg(lines, strdup(""));
-    addArg(lines, heading);
-    addArg(lines, line);
-}
-
-// Whether the line is "## category", with the category of the atom
-static int isHeadingOf(const char* line, const char* atom) {
-    atom += strspn(atom, "<>=~");
-    size_t length = strcspn(atom, "/");
-    return strncmp(line, "## ", 3) == 0 && strncmp(line + 3, atom, length) == 0 &&
-           line[3 + length + strspn(line + 3 + length, " \t")] == '\0';
 }
 
 static void dropLine(Args* lines, size_t index) {
@@ -2142,14 +2120,153 @@ static void dropLine(Args* lines, size_t index) {
 
 static int isBlank(const char* line) { return line[strspn(line, " \t")] == '\0'; }
 
-// Remove all lines for exactly this atom. The heading "## category" goes too if nothing
-// is left below it. Returns 0 if there is no such line.
-static int removeKeyword(Args* lines, const char* atom) {
+// Return what follows the atom in its line, or NULL if the line is for something else
+static const char* entryOf(const char* line, const char* atom) {
+    line += strspn(line, " \t");
+    size_t length = strcspn(line, " \t#");
+    return length > 0 && length == strlen(atom) && strncmp(line, atom, length) == 0 ? line + length : NULL;
+}
+
+// Whether a line of the file already accepts the keyword for the package
+static int acceptsKeyword(const char* line, const char* package, const char* keyword) {
+    const char* rest = entryOf(line, package);
+    if (!rest) return 0;
+    char text[1024];
+    snprintf(text, sizeof(text), "%.*s", (int)strcspn(rest, "#"), rest);
+    // Without a keyword Portage takes the testing one
+    return isBlank(text) || containsWord(text, keyword);
+}
+
+// Add a line below the heading "## category/name:repository", or both at the end.
+// Everything else stays as it is.
+static void addEntry(Args* lines, const char* package, const char* repository, char* line) {
+    char* heading = makeText("## %s%s%s", package, repository ? ":" : "", repository ? repository : "");
+    size_t length = strlen(heading), i = 0;
+    while (i < lines->count && (strncmp(lines->items[i], heading, length) != 0 || !isBlank(lines->items[i] + length))) i++;
+    if (i < lines->count) {
+        free(heading);
+        i++;
+        while (i < lines->count && !isBlank(lines->items[i]) && strncmp(lines->items[i], "##", 2) != 0) i++;
+        insertLine(lines, i, line);
+        return;
+    }
+    if (lines->count > 0 && !isBlank(lines->items[lines->count - 1])) addArg(lines, strdup(""));
+    addArg(lines, heading);
+    addArg(lines, line);
+}
+
+static int addKeyword(Args* lines, const char* package, const char* repository, const char* keyword) {
+    for (size_t i = 0; i < lines->count; i++) {
+        if (acceptsKeyword(lines->items[i], package, keyword)) return 0;
+    }
+    addEntry(lines, package, repository, makeText("%s %s", package, keyword));
+    return 1;
+}
+
+// Whether "flag" or "-flag" is one of the words
+static int mentionsFlag(const Args* flags, const char* word, size_t length) {
+    if (length > 0 && *word == '-') word++, length--;
+    for (size_t i = 0; i < flags->count; i++) {
+        const char* flag = flags->items[i] + (*flags->items[i] == '-');
+        if (strlen(flag) == length && strncmp(flag, word, length) == 0) return 1;
+    }
+    return 0;
+}
+
+// Set these flags for the package. The last line for it wins in Portage, so they go
+// there and replace their opposite. The other flags stay.
+static int addUseFlags(Args* lines, const char* package, const char* repository, const Args* flags) {
+    size_t last = lines->count;
+    for (size_t i = 0; i < lines->count; i++) {
+        if (entryOf(lines->items[i], package)) last = i;
+    }
+    char* wanted = makeText("");
+    for (size_t i = 0; i < flags->count; i++) {
+        char* longer = makeText("%s %s", wanted, flags->items[i]);
+        free(wanted);
+        wanted = longer;
+    }
+    if (last == lines->count) {
+        addEntry(lines, package, repository, makeText("%s%s", package, wanted));
+        free(wanted);
+        return 1;
+    }
+    const char* rest = entryOf(lines->items[last], package);
+    size_t end = strcspn(rest, "#");
+    char* old = makeText("%.*s", (int)end, rest);
+    int missing = 0;
+    for (size_t i = 0; i < flags->count; i++) missing |= !containsWord(old, flags->items[i]);
+    // "-*" and groups like "VIDEO_CARDS: x" depend on the order
+    if (strpbrk(old, "*:")) {
+        insertLine(lines, last + 1, makeText("%s%s", package, wanted));
+        missing = 1;
+    } else if (missing) {
+        char* line = makeText("%s", package);
+        for (const char* word = old; *(word += strspn(word, " \t"));) {
+            size_t length = strcspn(word, " \t");
+            if (!mentionsFlag(flags, word, length)) {
+                char* longer = makeText("%s %.*s", line, (int)length, word);
+                free(line);
+                line = longer;
+            }
+            word += length;
+        }
+        char* whole = makeText("%s%s%s%s", line, wanted, rest[end] ? " " : "", rest + end);
+        free(line);
+        free((char*)lines->items[last]);
+        lines->items[last] = whole;
+    }
+    free(old);
+    free(wanted);
+    return missing;
+}
+
+// Cut "=category/name-1.2-r3:0::repository" into its name and version
+static char* cutAtom(char* atom) {
+    atom[strcspn(atom, ":")] = '\0';
+    char* dash = strrchr(atom, '-');
+    if (dash && dash[1] == 'r' && dash[2] && strspn(dash + 2, "0123456789") == strlen(dash + 2)) {
+        *dash = '\0';
+        char* version = strrchr(atom, '-');
+        *dash = '-';
+        dash = version;
+    }
+    if (!dash || !strchr("0123456789", dash[1]) || !dash[1]) return NULL;
+    *dash = '\0';
+    return dash + 1;
+}
+
+// Store the "category/name" of an atom. Returns 0 if it is not for a single package.
+static int atomName(const char* atom, char* name, size_t size) {
+    const size_t operators = strspn(atom, "<>=~");
+    snprintf(name, size, "%s", atom + operators);
+    name[strcspn(name, ":[")] = '\0';
+    if (operators > 0) {
+        size_t length = strlen(name);
+        if (length > 0 && name[length - 1] == '*') name[length - 1] = '\0';  // =a/b-1*
+        if (!cutAtom(name)) return 0;
+    }
+    return isPackageName(name);
+}
+
+// Whether the line is a heading for the atom: "## category/name", also with
+// ":repository", or "## category" from older versions
+static int isHeadingOf(const char* line, const char* atom) {
+    char name[512];
+    if (strncmp(line, "## ", 3) != 0 || !atomName(atom, name, sizeof(name))) return 0;
+    line += 3;
+    size_t length = strcspn(name, "/");
+    if (strncmp(line, name, length) == 0 && isBlank(line + length)) return 1;
+    length = strlen(name);
+    return strncmp(line, name, length) == 0 && (isBlank(line + length) || line[length] == ':');
+}
+
+// Remove all lines for exactly this atom. Their heading goes too if nothing is left
+// below it. Returns 0 if there is no such line.
+static int removeEntry(Args* lines, const char* atom) {
     int found = 0;
     for (size_t i = 0; i < lines->count;) {
-        const char* text = lines->items[i] + strspn(lines->items[i], " \t");
-        size_t length = strcspn(text, " \t#");
-        if (length == 0 || length != strlen(atom) || strncmp(text, atom, length) != 0) {
+        if (!entryOf(lines->items[i], atom)) {
             i++;
             continue;
         }
@@ -2171,159 +2288,338 @@ static int removeKeyword(Args* lines, const char* atom) {
     return found;
 }
 
-// Add the keyword for these packages, or without a keyword remove these atoms
-static int writeKeywords(const Args* names, const char* keyword) {
-    char path[4096], directory[4096], temporary[4200];
-    if (!keywordsPath(path, sizeof(path))) return 1;
-    char* target = realpath(path, NULL);  // it may be a link
-    if (target) snprintf(path, sizeof(path), "%s", target);
-    free(target);
-    snprintf(directory, sizeof(directory), "%.*s", (int)(strrchr(path, '/') - path), path);
-    umask(022);
-    if (keyword) mkdir(directory, 0755);  // may exist
-
+// One of the files, while it is changed
+typedef struct {
+    char path[4096];
+    Args lines;
     struct stat st;
-    int exists = stat(path, &st) == 0;
-    char* text = exists ? readText(path) : NULL;
-    if (exists && (!text || strlen(text) != (size_t)st.st_size)) {
-        fprintf(stderr, "Error: Cannot read %s\n", path);
+    int exists;
+    int changed;
+} OpenFile;
+
+static int openPackageFile(PackageFile file, OpenFile* open) {
+    memset(open, 0, sizeof(*open));
+    if (!packageFilePath(file, open->path, sizeof(open->path))) return 1;
+    char* target = realpath(open->path, NULL);  // it may be a link
+    if (target) snprintf(open->path, sizeof(open->path), "%s", target);
+    free(target);
+    open->exists = stat(open->path, &open->st) == 0;
+    char* text = open->exists ? readText(open->path) : NULL;
+    if (open->exists && (!text || strlen(text) != (size_t)open->st.st_size)) {
+        fprintf(stderr, "Error: Cannot read %s\n", open->path);
         free(text);
         return 1;
     }
-    Args lines = {0};
     char* rest = text;
     for (char* line; (line = nextField(&rest, '\n'));) {
-        if (rest || *line) addArg(&lines, strdup(line));
+        if (rest || *line) addArg(&open->lines, strdup(line));
     }
-    size_t before = lines.count;
-    int result = 0;
-    for (size_t i = 0; i < names->count; i++) {
-        if (keyword) {
-            addKeyword(&lines, names->items[i], keyword);
-        } else if (!removeKeyword(&lines, names->items[i])) {
-            fprintf(stderr, "Error: '%s' is not in %s\n", names->items[i], path);
-            result = 1;
-        }
-    }
-
-    if (result == 0 && lines.count != before) {
-        // Portage ignores files that start with a dot
-        snprintf(temporary, sizeof(temporary), "%s/.altpkg.XXXXXX", directory);
-        int fd = mkstemp(temporary);
-        FILE* out = fd >= 0 ? fdopen(fd, "w") : NULL;
-        for (size_t i = 0; out && i < lines.count; i++) fprintf(out, "%s\n", lines.items[i]);
-        int failed = !out || fflush(out) != 0 || fchmod(fd, exists ? st.st_mode & 07777 : 0644) != 0 ||
-                     (exists && fchown(fd, st.st_uid, st.st_gid) != 0);
-        if (out) failed |= fclose(out) != 0;
-        if (failed || rename(temporary, path) != 0) {
-            fprintf(stderr, "Error: Cannot write %s: %s\n", path, strerror(errno));
-            if (fd >= 0) unlink(temporary);
-            result = 1;
-        }
-    }
-    for (size_t i = 0; i < lines.count; i++) free((char*)lines.items[i]);
-    freeArgs(&lines);
     free(text);
-    return result;
+    return 0;
 }
 
-// testing apply: runs as root, also for altpkg-gui through pkexec
-// With --remove first, remove entries instead. This never calls sudo.
-static int testingApply(char** argv) {
-    Args names = {0};
-    if (*argv && strcmp(*argv, "--remove") == 0) {
-        while (*++argv) addArg(&names, *argv);
-        int removed = writeKeywords(&names, NULL);
-        freeArgs(&names);
-        return removed;
-    }
-    for (; *argv; argv++) {
-        if (!isPackageName(*argv)) {
-            fprintf(stderr, "Error: '%s' is not a package like category/name.\n", *argv);
-            freeArgs(&names);
-            return 1;
-        }
-        addArg(&names, *argv);
-    }
-    char arch[64], keyword[66];
+static int savePackageFile(const OpenFile* open) {
+    char directory[4096], temporary[4200];
+    snprintf(directory, sizeof(directory), "%.*s", (int)(strrchr(open->path, '/') - open->path), open->path);
+    umask(022);
+    mkdir(directory, 0755);  // may exist
+    // Portage ignores files that start with a dot
+    snprintf(temporary, sizeof(temporary), "%s/.altpkg.XXXXXX", directory);
+    int fd = mkstemp(temporary);
+    FILE* out = fd >= 0 ? fdopen(fd, "w") : NULL;
+    for (size_t i = 0; out && i < open->lines.count; i++) fprintf(out, "%s\n", open->lines.items[i]);
+    int failed = !out || fflush(out) != 0 || fchmod(fd, open->exists ? open->st.st_mode & 07777 : 0644) != 0 ||
+                 (open->exists && fchown(fd, open->st.st_uid, open->st.st_gid) != 0);
+    if (out) failed |= fclose(out) != 0;
+    if (!failed && rename(temporary, open->path) == 0) return 0;
+    fprintf(stderr, "Error: Cannot write %s: %s\n", open->path, strerror(errno));
+    if (fd >= 0) unlink(temporary);
+    return 1;
+}
+
+static int isRepositoryName(const char* name) {
+    return *name && *name != '-' &&
+           strspn(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") == strlen(name);
+}
+
+static int isUseFlag(const char* flag) {
+    flag += *flag == '-';
+    return *flag && !strchr("-+_@", *flag) &&
+           strspn(flag, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+_@-") == strlen(flag);
+}
+
+static int testingKeyword(char* keyword, size_t size) {
+    char arch[64];
     int result = capture(ARGS("portageq", "envvar", "ARCH"), arch, sizeof(arch));
     arch[strcspn(arch, "\n")] = '\0';
-    if (names.count == 0 || result != 0 || !*arch || strspn(arch, "abcdefghijklmnopqrstuvwxyz0123456789-_") != strlen(arch)) {
-        fprintf(stderr, names.count == 0 ? "Error: Missing argument for 'testing apply'.\n"
-                                         : "Error: Cannot read ARCH from the Portage configuration.\n");
-        freeArgs(&names);
+    if (result != 0 || !*arch || strspn(arch, "abcdefghijklmnopqrstuvwxyz0123456789-_") != strlen(arch)) {
+        fprintf(stderr, "Error: Cannot read ARCH from the Portage configuration.\n");
         return 1;
     }
-    snprintf(keyword, sizeof(keyword), "~%s", arch);
-    result = writeKeywords(&names, keyword);
-    freeArgs(&names);
+    snprintf(keyword, size, "~%s", arch);
+    return 0;
+}
+
+// testing apply, use apply: run as root, also for altpkg-gui through pkexec. They never
+// call sudo.
+//   [--remove] [--testing] category/name[::repository]... [--use] category/name[::repository] flag...
+// --testing and --use select the file for what follows. Either everything is done or nothing.
+static int applyEntries(PackageFile file, char** argv) {
+    OpenFile files[PACKAGE_FILES];
+    int result = openPackageFile(FILE_KEYWORDS, &files[FILE_KEYWORDS]);
+    result |= openPackageFile(FILE_USE, &files[FILE_USE]);
+    int removing = 0, count = 0;
+    char keyword[66] = "";
+    for (; result == 0 && *argv; argv++) {
+        if (strcmp(*argv, "--remove") == 0) {
+            removing = 1;
+        } else if (strcmp(*argv, "--testing") == 0) {
+            file = FILE_KEYWORDS;
+        } else if (strcmp(*argv, "--use") == 0) {
+            file = FILE_USE;
+        } else if (removing) {
+            count++;
+            files[file].changed = 1;
+            if (!removeEntry(&files[file].lines, *argv)) {
+                fprintf(stderr, "Error: '%s' is not in %s\n", *argv, files[file].path);
+                result = 1;
+            }
+        } else {
+            count++;
+            char* name = makeText("%s", *argv);
+            char* repository = strstr(name, "::");
+            if (repository) {
+                *repository = '\0';
+                repository += 2;
+            }
+            Args flags = {0};
+            while (file == FILE_USE && argv[1] && isUseFlag(argv[1])) addArg(&flags, *++argv);
+            if (!isPackageName(name) || (repository && !isRepositoryName(repository))) {
+                fprintf(stderr, "Error: '%s' is not a package like category/name.\n", name);
+                result = 1;
+            } else if (file == FILE_USE && flags.count == 0) {
+                fprintf(stderr, "Error: No USE flags for '%s'.\n", name);
+                result = 1;
+            } else if (file == FILE_USE) {
+                files[file].changed |= addUseFlags(&files[file].lines, name, repository, &flags);
+            } else {
+                if (!*keyword) result = testingKeyword(keyword, sizeof(keyword));
+                if (result == 0) files[file].changed |= addKeyword(&files[file].lines, name, repository, keyword);
+            }
+            freeArgs(&flags);
+            free(name);
+        }
+    }
+    if (result == 0 && count == 0) {
+        fprintf(stderr, "Error: Missing argument for 'apply'.\n");
+        result = 1;
+    }
+    for (int i = 0; i < PACKAGE_FILES; i++) {
+        if (result == 0 && files[i].changed) result = savePackageFile(&files[i]);
+        for (size_t j = 0; j < files[i].lines.count; j++) free((char*)files[i].lines.items[j]);
+        freeArgs(&files[i].lines);
+    }
     return result;
 }
 
-// Cut "=category/name-1.2-r3:0::repository" into its name and version
-static char* cutAtom(char* atom) {
-    atom[strcspn(atom, ":")] = '\0';
-    char* dash = strrchr(atom, '-');
-    if (dash && dash[1] == 'r' && dash[2] && strspn(dash + 2, "0123456789") == strlen(dash + 2)) {
-        *dash = '\0';
-        char* version = strrchr(atom, '-');
-        *dash = '-';
-        dash = version;
+// Run "use apply" with these arguments as root. Frees them.
+static int applyAsRoot(Args arguments) {
+    int result;
+    if (geteuid() == 0) {
+        result = applyEntries(FILE_USE, (char**)arguments.items);
+    } else {
+        Args args = ARGS("use", "apply");
+        addAll(&args, &arguments);
+        result = runSelfAsRoot(args);
     }
-    if (!dash || !strchr("0123456789", dash[1]) || !dash[1]) return NULL;
-    *dash = '\0';
-    return dash + 1;
+    freeArgs(&arguments);
+    return result;
 }
 
-// Ask emerge which packages, also dependencies, need the testing branch. Returns 0 on
-// success; the list may be empty. Nothing else that emerge wants is done here.
-static int neededKeywords(PackageList* list, const Options* opts) {
-    Args args = ARGS("emerge", "--pretend", "--color=n", "--nospinner", "--autounmask=y", "--autounmask-write=n",
-                     "--oneshot");
+// What a package needs before emerge can install it
+typedef struct {
+    const char* name;
+    const char* version;
+    const char* repository;
+    const char* keyword;  // to accept, or NULL
+    const char* use;      // flags to set, or NULL
+    int rebuild;          // installed in this version, but has to be installed again
+    int binary;
+} Change;
+
+typedef struct {
+    Change* items;
+    size_t count;
+    char* output;  // of emerge
+    char* text;    // the strings of the items
+    char* merges;  // and these
+    Args buffers;  // and these
+} ChangeList;
+
+static void freeChanges(ChangeList* list) {
+    free(list->items);
+    free(list->output);
+    free(list->text);
+    free(list->merges);
+    for (size_t i = 0; i < list->buffers.count; i++) free((char*)list->buffers.items[i]);
+    freeArgs(&list->buffers);
+}
+
+static Change* changeFor(ChangeList* list, const char* name) {
+    for (size_t i = 0; i < list->count; i++) {
+        if (strcmp(list->items[i].name, name) == 0) return &list->items[i];
+    }
+    Change* items = realloc(list->items, (list->count + 1) * sizeof(*items));
+    if (!items) {
+        fprintf(stderr, "Error: Out of memory.\n");
+        exit(1);
+    }
+    list->items = items;
+    Change* change = &items[list->count++];
+    memset(change, 0, sizeof(*change));
+    change->name = name;
+    return change;
+}
+
+// With --binpkg-respect-use=y Portage does not say which USE flags are missing. Without
+// it, it chooses the same binary packages and does. 'n' would choose others, so it stays.
+static void allowUseProposals(void) {
+    char options[8192];
+    if (capture(ARGS("portageq", "envvar", "EMERGE_DEFAULT_OPTS"), options, sizeof(options)) != 0) return;
+    char* kept = makeText("");
+    int dropped = 0;
+    for (const char* word = options; *(word += strspn(word, " \t\n"));) {
+        static const char NAME[] = "--binpkg-respect-use";
+        size_t length = strcspn(word, " \t\n"), size = strlen(NAME);
+        const char* next = word + length;
+        if (length >= size && strncmp(word, NAME, size) == 0 && (length == size || word[size] == '=')) {
+            const char* value = length > size ? word + size + 1 : next + strspn(next, " \t\n");
+            size_t end = strcspn(value, " \t\n");
+            int yes = (end == 1 && *value == 'y') || (end == 4 && (strncmp(value, "True", 4) == 0));
+            int no = (end == 1 && *value == 'n') || (end == 5 && (strncmp(value, "False", 5) == 0));
+            if (yes || (length == size && !no)) {
+                dropped = 1;
+                word = length == size && yes ? value + end : next;
+                continue;
+            }
+        }
+        char* longer = makeText("%s%s%.*s", kept, *kept ? " " : "", (int)length, word);
+        free(kept);
+        kept = longer;
+        word = next;
+    }
+    if (dropped) setenv("EMERGE_DEFAULT_OPTS", kept, 1);
+    free(kept);
+}
+
+// Read lines like "[ebuild   R   ~] category/name-1.2-r3:0/1::repository  USE=..."
+static void readMerges(ChangeList* list) {
+    char* rest = list->merges;
+    for (char* line; (line = nextField(&rest, '\n'));) {
+        int binary = strncmp(line, "[binary ", 8) == 0;
+        char* end = strchr(line, ']');
+        if (!end || (!binary && strncmp(line, "[ebuild ", 8) != 0)) continue;
+        *end++ = '\0';
+        int rebuild = strchr(line + 8, 'R') != NULL;
+        char* atom = end + strspn(end, " ");
+        atom[strcspn(atom, " ")] = '\0';
+        char* repository = strstr(atom, "::");
+        if (repository) {
+            *repository = '\0';
+            repository += 2;
+        }
+        atom[strcspn(atom, ":")] = '\0';
+        // Binary packages also have the number of their build: name-1.2-r3-4
+        char* build = binary ? strrchr(atom, '-') : NULL;
+        if (build && build[1] && strspn(build + 1, "0123456789") == strlen(build + 1)) {
+            char* without = makeText("%.*s", (int)(build - atom), atom);
+            if (cutAtom(without)) *build = '\0';
+            free(without);
+        }
+        char* version = cutAtom(atom);
+        if (!version || !isPackageName(atom)) continue;
+        int known = 0;
+        for (size_t i = 0; i < list->count; i++) known |= strcmp(list->items[i].name, atom) == 0;
+        if (!known && !rebuild) continue;
+        Change* change = changeFor(list, atom);
+        if (!change->version) change->version = version;
+        if (repository && isRepositoryName(repository)) change->repository = repository;
+        change->rebuild |= rebuild;
+        change->binary = binary;
+    }
+}
+
+// Ask emerge what these packages and their dependencies need: versions of the testing
+// branch and, with 'use', USE flags. Anything else is an error. Returns 0 on success;
+// without any needed change the list is empty.
+static int neededChanges(ChangeList* list, const Options* opts, int use) {
+    allowUseProposals();
+    Args args = ARGS("emerge", "--pretend", "--verbose", "--color=n", "--nospinner", "--autounmask=y",
+                     "--autounmask-write=n", "--autounmask-backtrack=y", "--oneshot");
     addSourceFlags(&args, opts->source);
     addAll(&args, &opts->names);
-    char* output;
-    int result = captureAll(args, 2, &output);
-    addArg(&list->buffers, output);
-    char* copy = strdup(output);
-    if (!copy) return 1;
-    addArg(&list->buffers, copy);
+    int result = captureAll(args, 2, &list->output);
+    list->text = makeText("%s", list->output);
+    list->merges = makeText("%s", list->output);
 
-    int keywords = 0, others = 0, known = 0;
-    for (char* line; (line = nextField(&copy, '\n'));) {
+    enum { NOTHING, KEYWORDS, USE, OTHERS } section = NOTHING;
+    int known = 0, unwanted = 0;
+    char* rest = list->text;
+    for (char* line; (line = nextField(&rest, '\n'));) {
         if (strncmp(line, "The following ", 14) == 0 && strstr(line, " changes are necessary")) {
-            keywords = strncmp(line + 14, "keyword ", 8) == 0;
-            others = !keywords;
+            section = strncmp(line + 14, "keyword ", 8) == 0      ? KEYWORDS
+                      : use && strncmp(line + 14, "USE ", 4) == 0 ? USE
+                                                                  : OTHERS;
             known = 1;
-            if (others) fprintf(stderr, "%s\n", line);
+            if (section == OTHERS) {
+                fprintf(stderr, "%s\n", line);
+                unwanted = 1;
+            }
             continue;
         }
-        if (others && *line) fprintf(stderr, "%s\n", line);
-        if (others && !*line) others = 0;
-        if (!keywords || *line != '=') continue;
-        char* atom = nextField(&line, ' ') + 1;
+        if (section == OTHERS) {
+            if (*line) fprintf(stderr, "%s\n", line);
+        }
+        if (!*line) section = NOTHING;
+        if ((section != KEYWORDS && section != USE) || !strchr("=>", *line)) continue;
+        char* atom = nextField(&line, ' ');
+        atom += strspn(atom, ">=");
         char* version = cutAtom(atom);
-        const char* keyword = line ? nextField(&line, ' ') : "";
-        if (!version || !isPackageName(atom) || keyword[0] != '~') {
+        if (!version || !isPackageName(atom) || (section == KEYWORDS && (!line || *line != '~'))) {
             fprintf(stderr, "Error: %s has no version for this kind of computer.\n", atom);
             return 1;
         }
-        size_t i = 0;
-        while (i < list->count && strcmp(list->items[i].name, atom) != 0) i++;
-        if (i < list->count) continue;  // another slot
-        Package* package = addPackage(list, atom);
-        package->available = version;
-        package->description = keyword;
+        Change* change = changeFor(list, atom);
+        if (!change->version) change->version = version;
+        if (section == KEYWORDS) {
+            change->keyword = nextField(&line, ' ');
+        } else if (!change->use) {
+            change->use = line;
+        } else {  // another slot, and the file has one line for all of them
+            for (char* flag; (flag = nextField(&line, ' '));) {
+                if (!*flag || containsWord(change->use, flag)) continue;
+                change->use = makeText("%s %s", change->use, flag);
+                addArg(&list->buffers, change->use);
+            }
+        }
     }
-    if (strstr(output, "The following mask changes") || strstr(output, "The following USE changes") ||
-        strstr(output, "The following license changes")) {
-        fprintf(stderr, "Error: This also needs the changes above, which altpkg does not make. Nothing was changed.\n");
+    if (unwanted) {
+        fprintf(stderr, "Error: This also needs the changes above, which altpkg does not make%s. Nothing was changed.\n",
+                !use && strstr(list->output, "The following USE changes") ? " here (USE flags: altpkg use)" : "");
         return 1;
     }
-    if (result != 0 && !known) {
-        fprintf(stderr, "%s\nError: emerge cannot install this.\n", output);
+    // These stay, whatever is changed
+    static const char* const PROBLEMS[] = {"REQUIRED_USE flag constraints are unsatisfied", "emerge: there are no ",
+                                           "section of the Gentoo Linux x86 Handbook"};
+    int impossible = result != 0 && !known;
+    for (size_t i = 0; i < sizeof(PROBLEMS) / sizeof(PROBLEMS[0]); i++) {
+        impossible |= result != 0 && strstr(list->output, PROBLEMS[i]) != NULL;
+    }
+    if (impossible) {
+        fprintf(stderr, "%s\nError: emerge cannot install this.\n", list->output);
         return 1;
     }
+    if (list->count > 0) readMerges(list);
     return 0;
 }
 
@@ -2331,15 +2627,7 @@ static int neededKeywords(PackageList* list, const Options* opts) {
 // repository. Returns -1 if the atom is not for a single package.
 static int isAtomInstalled(const char* atom) {
     char name[512], path[1024], directory[4096];
-    const size_t operators = strspn(atom, "<>=~");
-    snprintf(name, sizeof(name), "%s", atom + operators);
-    name[strcspn(name, ":[")] = '\0';
-    if (operators > 0) {
-        size_t length = strlen(name);
-        if (length > 0 && name[length - 1] == '*') name[length - 1] = '\0';  // =a/b-1*
-        if (!cutAtom(name)) return -1;
-    }
-    if (!isPackageName(name)) return -1;
+    if (!atomName(atom, name, sizeof(name))) return -1;
     char* package = strchr(name, '/');
     *package++ = '\0';
     snprintf(path, sizeof(path), "/var/db/pkg/%s", name);
@@ -2354,43 +2642,51 @@ static int isAtomInstalled(const char* atom) {
     return found;
 }
 
-// testing list: what the file accepts now
-static int testingList(int json) {
+// Cut the next entry of the text into its atom and value. Returns 0 at the end.
+static int nextEntry(char** rest, char** atom, char** value) {
+    for (char* line; (line = nextField(rest, '\n'));) {
+        line[strcspn(line, "#\r")] = '\0';
+        line += strspn(line, " \t");
+        size_t length = strcspn(line, " \t");
+        if (length == 0) continue;
+        *atom = line;
+        *value = line + length;
+        if (**value) *(*value)++ = '\0';
+        *value += strspn(*value, " \t");
+        for (size_t end = strlen(*value); end > 0 && strchr(" \t", (*value)[end - 1]);) (*value)[--end] = '\0';
+        return 1;
+    }
+    return 0;
+}
+
+// testing list, use list: what is in the file now
+static int listEntries(PackageFile file, int json) {
     char path[4096];
-    if (!keywordsPath(path, sizeof(path))) return 1;
+    if (!packageFilePath(file, path, sizeof(path))) return 1;
     char* text = readText(path);
     if (!text && errno != ENOENT) {
         fprintf(stderr, "Error: Cannot read %s: %s\n", path, strerror(errno));
         return 1;
     }
     int count = 0;
-    char* rest = text;
+    char *rest = text, *atom, *value;
     if (json) printf("[");
-    for (char* line; (line = nextField(&rest, '\n'));) {
-        line[strcspn(line, "#\r")] = '\0';
-        line += strspn(line, " \t");
-        size_t length = strcspn(line, " \t");
-        if (length == 0) continue;
-        char* keywords = line + length;
-        if (*keywords) *keywords++ = '\0';
-        keywords += strspn(keywords, " \t");
-        for (size_t end = strlen(keywords); end > 0 && strchr(" \t", keywords[end - 1]);) keywords[--end] = '\0';
-        const int installed = isAtomInstalled(line);
+    while (nextEntry(&rest, &atom, &value)) {
+        const int installed = isAtomInstalled(atom);
         if (!json) {
-            printf("%s%s%s%s\n", line, *keywords ? " " : "", keywords, installed == 0 ? "  (not installed)" : "");
+            printf("%s%s%s%s\n", atom, *value ? " " : "", value, installed == 0 ? "  (not installed)" : "");
             count++;
             continue;
         }
-        const char* category = line + strspn(line, "<>=~");
-        length = strcspn(category, "/");
+        const char* category = atom + strspn(atom, "<>=~");
         printf("%s\n  {\"name\": ", count++ > 0 ? "," : "");
-        printJsonString(line, strlen(line));
-        printJsonField("keyword", orNull(keywords));
+        printJsonString(atom, strlen(atom));
+        printJsonField(file == FILE_USE ? "use" : "keyword", orNull(value));
         printf(", \"group\": ");
         if (installed < 0) {
             printf("null");
         } else {
-            printJsonString(category, length);
+            printJsonString(category, strcspn(category, "/"));
         }
         printf(", \"installed\": %s}", installed < 0 ? "null" : installed ? "true" : "false");
     }
@@ -2403,28 +2699,25 @@ static int testingList(int json) {
     return 0;
 }
 
-// testing list, remove and apply. Anything else is a package.
-static int testingCommand(const char* action, char** argv) {
-    if (strcmp(action, "apply") == 0) return testingApply(argv);
+// testing and use with list, remove or apply. Anything else is a package.
+static int entriesCommand(PackageFile file, const char* action, char** argv) {
+    if (strcmp(action, "apply") == 0) return applyEntries(file, argv);
+    const char* command = file == FILE_USE ? "use" : "testing";
     const int list = strcmp(action, "list") == 0;
     Options opts = {0};
-    int result = parseOptions(&opts, "testing", list ? "j" : "", "", 0, argv);
+    int result = parseOptions(&opts, command, list ? "j" : "", "", 0, argv);
     if (result == 0 && list && opts.names.count > 0) {
-        fprintf(stderr, "Error: Unexpected argument '%s' for 'testing list'.\n", opts.names.items[0]);
+        fprintf(stderr, "Error: Unexpected argument '%s' for '%s list'.\n", opts.names.items[0], command);
         result = 1;
     } else if (result == 0 && !list && opts.names.count == 0) {
-        fprintf(stderr, "Error: Missing argument for 'testing remove'.\n");
+        fprintf(stderr, "Error: Missing argument for '%s remove'.\n", command);
         result = 1;
     } else if (result == 0 && list) {
-        result = testingList(opts.json);
+        result = listEntries(file, opts.json);
     } else if (result == 0) {
-        if (geteuid() == 0) {
-            result = writeKeywords(&opts.names, NULL);
-        } else {
-            Args args = ARGS("testing", "apply", "--remove");
-            addAll(&args, &opts.names);
-            result = runSelfAsRoot(args);
-        }
+        Args args = ARGS("--remove", file == FILE_USE ? "--use" : "--testing");
+        addAll(&args, &opts.names);
+        result = applyAsRoot(args);
         if (result == 0) printf("Removed. Nothing was uninstalled.\n");
     }
     freeArgs(&opts.names);
@@ -2432,41 +2725,142 @@ static int testingCommand(const char* action, char** argv) {
     return result;
 }
 
-static int gentooTesting(const Options* opts) {
-    PackageList list = {0};
-    int result = neededKeywords(&list, opts);
+// Whether the user may have meant the package of the atom with this argument
+static int namesPackage(const char* argument, const char* atom) {
+    char name[512], wanted[512];
+    if (!atomName(atom, name, sizeof(name))) return 0;
+    const size_t operators = strspn(argument, "<>=~");
+    snprintf(wanted, sizeof(wanted), "%s", argument + operators);
+    if (operators > 0 && !cutAtom(wanted)) return 0;
+    wanted[strcspn(wanted, ":[")] = '\0';
+    return strcmp(wanted, strchr(wanted, '/') ? name : strchr(name, '/') + 1) == 0;
+}
+
+// After these packages were removed: offer to remove their entries too
+static void offerCleanup(const Options* opts) {
+    if (opts->pretend || opts->yes) return;
+    Args args = ARGS("--remove");
+    char* texts[PACKAGE_FILES] = {0};
+    for (int file = 0; file < PACKAGE_FILES; file++) {
+        char path[4096];
+        if (!packageFilePath(file, path, sizeof(path)) || !(texts[file] = readText(path))) continue;
+        int first = 1;
+        char *rest = texts[file], *atom, *value;
+        while (nextEntry(&rest, &atom, &value)) {
+            int meant = 0, known = 0;
+            for (size_t i = 0; i < opts->names.count; i++) meant |= namesPackage(opts->names.items[i], atom);
+            if (!meant || isAtomInstalled(atom) != 0) continue;
+            if (args.count == 1) printf("\nThese entries for what you removed are still there:\n");
+            if (first) {
+                printf("\n%s:\n", path);
+                addArg(&args, file == FILE_USE ? "--use" : "--testing");
+            }
+            printf("  %s %s\n", atom, value);
+            for (size_t i = args.count; i-- > 0 && args.items[i][0] != '-';) known |= strcmp(args.items[i], atom) == 0;
+            if (!known) addArg(&args, atom);
+            first = 0;
+        }
+    }
+    if (args.count > 1 && confirm("Remove these entries too?")) {
+        if (applyAsRoot(args) == 0) printf("Removed.\n");
+    } else {
+        if (args.count > 1) printf("They stay.\n");
+        freeArgs(&args);
+    }
+    for (int file = 0; file < PACKAGE_FILES; file++) free(texts[file]);
+}
+
+static void printChanges(const ChangeList* list) {
+    char path[4096];
+    int count = 0;
+    for (size_t i = 0; i < list->count; i++) {
+        const Change* change = &list->items[i];
+        if (!change->keyword) continue;
+        if (count++ == 0) {
+            if (!packageFilePath(FILE_KEYWORDS, path, sizeof(path))) path[0] = '\0';
+            printf("These need the testing branch and would be added to %s:\n\n", path);
+        }
+        printf("  %s %s  (now %s)\n", change->name, change->keyword, change->version);
+    }
+    if (count > 0) printf("\nThis also accepts all later testing versions of them.\n");
+    const int accepted = count > 0;
+    count = 0;
+    for (size_t i = 0; i < list->count; i++) {
+        const Change* change = &list->items[i];
+        if (!change->use) continue;
+        if (count++ == 0) {
+            if (!packageFilePath(FILE_USE, path, sizeof(path))) path[0] = '\0';
+            printf("%sThese need other USE flags, which would be set in %s:\n\n", accepted ? "\n" : "", path);
+        }
+        printf("  %s %s\n", change->name, change->use);
+    }
+    count = 0;
+    for (size_t i = 0; i < list->count; i++) {
+        const Change* change = &list->items[i];
+        if (!change->rebuild) continue;
+        if (count++ == 0) printf("\nThese are already installed and would be installed again:\n\n");
+        printf("  %s-%s  (%s)\n", change->name, change->version, change->binary ? "binary package" : "built from source");
+    }
+}
+
+// testing and use with packages. Only 'use' also changes USE flags.
+static int gentooNeeds(const Options* opts, int use) {
+    ChangeList list = {0};
+    int result = neededChanges(&list, opts, use);
     if (opts->json) {
+        int count = 0;
         printf("[");
         for (size_t i = 0; result == 0 && i < list.count; i++) {
-            printf("%s\n  {\"name\": ", i > 0 ? "," : "");
-            printJsonString(list.items[i].name, strlen(list.items[i].name));
-            printJsonField("version", list.items[i].available);
-            printJsonField("keyword", list.items[i].description);
+            const Change* change = &list.items[i];
+            if (!use && !change->keyword) continue;
+            printf("%s\n  {\"name\": ", count++ > 0 ? "," : "");
+            printJsonString(change->name, strlen(change->name));
+            printJsonField("version", change->version);
+            if (use) printJsonField("repository", change->repository);
+            printJsonField("keyword", change->keyword);
+            if (use) {
+                printJsonField("use", change->use);
+                printf(", \"rebuild\": %s", change->rebuild ? "true" : "false");
+                printJsonField("source", change->binary ? "binary" : "source");
+            }
             printf("}");
         }
-        printf("%s]\n", result == 0 && list.count > 0 ? "\n" : "");
+        printf("%s]\n", count > 0 ? "\n" : "");
     } else if (result == 0 && list.count == 0) {
-        printf("Nothing to add: no testing versions are needed.\n");
+        printf(use ? "Nothing to add: no other USE flags or testing versions are needed.\n"
+                   : "Nothing to add: no testing versions are needed.\n");
     } else if (result == 0) {
-        char path[4096];
-        if (!keywordsPath(path, sizeof(path))) path[0] = '\0';
-        printf("These need the testing branch and would be added to %s:\n\n", path);
-        for (size_t i = 0; i < list.count; i++) {
-            printf("  %s %s  (now %s)\n", list.items[i].name, list.items[i].description, list.items[i].available);
-        }
-        printf("\nThis also accepts all later testing versions of them.\n");
+        printChanges(&list);
         if (!opts->pretend && (opts->yes || confirm("Add them?"))) {
-            Args args = ARGS("testing", "apply");
-            for (size_t i = 0; i < list.count; i++) addArg(&args, list.items[i].name);
-            result = geteuid() == 0 ? testingApply((char**)args.items + 2) : runSelfAsRoot(args);
-            if (geteuid() == 0) freeArgs(&args);
+            Args args = {0}, buffers = {0};
+            for (size_t i = 0; i < list.count; i++) {
+                const Change* change = &list.items[i];
+                char* atom = makeText("%s%s%s", change->name, change->repository ? "::" : "",
+                                      change->repository ? change->repository : "");
+                addArg(&buffers, atom);
+                if (change->keyword) {
+                    addArg(&args, "--testing");
+                    addArg(&args, atom);
+                }
+                if (!change->use) continue;
+                addArg(&args, "--use");
+                addArg(&args, atom);
+                char* flags = makeText("%s", change->use);
+                addArg(&buffers, flags);
+                for (char* flag; (flag = nextField(&flags, ' '));) {
+                    if (*flag) addArg(&args, flag);
+                }
+            }
+            result = applyAsRoot(args);
+            for (size_t i = 0; i < buffers.count; i++) free((char*)buffers.items[i]);
+            freeArgs(&buffers);
             if (result == 0) printf("Added. Install with: altpkg install %s\n", opts->names.items[0]);
         } else if (!opts->pretend) {
             printf("Nothing was changed.\n");
             result = 1;
         }
     }
-    freePackages(&list);
+    freeChanges(&list);
     return result;
 }
 
@@ -2902,6 +3296,7 @@ static int runDebian(CommandId id, const Options* opts) {
         case CMD_CLEAN:   return cleanWith(debianClean, opts);
         case CMD_CATEGORY:
         case CMD_TESTING:
+        case CMD_USE:
         case CMD_CONFIG:  break;
         case CMD_OWNER:
             for (size_t i = 0; i < opts->names.count; i++) {
@@ -3249,6 +3644,7 @@ static int runArch(CommandId id, const Options* opts) {
             return cleanWith(archClean, opts);
         case CMD_CONFIG:  return archConfig(opts);
         case CMD_TESTING:
+        case CMD_USE:
         case CMD_CATEGORY: break;
     }
     return 1;
@@ -3445,7 +3841,7 @@ static void printHelp(void) {
         "  -u, --upgradable       Only packages with a newer version (list)\n"
         "  -a, --all              With -u: also newer versions that are held back (list)\n"
         "  -j, --json             Print JSON for other programs (search, info, list,\n"
-        "                         config, category, news, testing, overlay list)\n"
+        "                         config, category, news, testing, use, overlay list)\n"
         "  --                     Pass everything after it to the package manager\n"
         "\n"
         "Gentoo only:\n"
@@ -3459,6 +3855,12 @@ static void printHelp(void) {
         "  testing list           List what is accepted there\n"
         "  testing remove <package>...\n"
         "                         No longer accept them; uninstalls nothing\n"
+        "  use <package>...       Set the USE flags that these packages and their dependencies\n"
+        "                         need, in package.use, and accept testing versions if they\n"
+        "                         are needed; shows what is installed again and asks first\n"
+        "  use list               List what is set there\n"
+        "  use remove <package>...\n"
+        "                         Remove all entries of these packages there\n"
         "  news                   List the news of Gentoo\n"
         "  news read [all|item]...\n"
         "                         Show the unread (or other) news and mark them as read\n"
@@ -3506,15 +3908,16 @@ static const Command COMMANDS[] = {
     {"config", CMD_CONFIG, 0, 0, 0, "pj", "pj"},
     {"category", CMD_CATEGORY, 0, 1, 0, "j", "j"},
     {"testing", CMD_TESTING, 1, ANY, 0, "bBspyj", "pyj"},
+    {"use", CMD_USE, 1, ANY, 0, "bBspyj", "pyj"},
 };
 
 static int runGentoo(CommandId id, const Options* opts) {
     if (id == CMD_CONFIG) return gentooConfig(opts);
-    if (id == CMD_TESTING) return gentooTesting(opts);
+    if (id == CMD_TESTING || id == CMD_USE) return gentooNeeds(opts, id == CMD_USE);
     if (opts->json || id == CMD_CATEGORY) return gentooJson(id, opts);
     switch (id) {
         case CMD_INSTALL: return gentooInstall(opts);
-        case CMD_REMOVE:  return report("Remove", gentooDepclean(opts, &opts->names));
+        case CMD_REMOVE:  return gentooRemove(opts);
         case CMD_PURGE:   return gentooPurge(opts);
         case CMD_UPDATE:  return gentooSync(NULL);
         case CMD_UPGRADE: return gentooUpgrade(opts);
@@ -3527,6 +3930,7 @@ static int runGentoo(CommandId id, const Options* opts) {
         case CMD_CLEAN:   return gentooCleanCommand(opts);
         case CMD_CONFIG:
         case CMD_TESTING:
+        case CMD_USE:
         case CMD_CATEGORY: break;
     }
     return 1;
@@ -3561,7 +3965,7 @@ static int runCommand(const Command* command, Distro distro, char** argv) {
     if (result == 0 && command->id == CMD_CATEGORY && distro == DISTRO_ARCH) {
         fprintf(stderr, "Error: '%s' is not supported on Arch: pacman knows no categories.\n", command->name);
         result = 1;
-    } else if (result == 0 && command->id == CMD_TESTING && distro != DISTRO_GENTOO) {
+    } else if (result == 0 && (command->id == CMD_TESTING || command->id == CMD_USE) && distro != DISTRO_GENTOO) {
         fprintf(stderr, "Error: '%s' is only supported on Gentoo.\n", command->name);
         result = 1;
     } else if (result == 0 && command->id == CMD_CATEGORY && opts.names.count == 0) {
@@ -3610,9 +4014,10 @@ int main(int argc, char* argv[]) {
         return 0;
     }
 
-    if (strcmp(cmd, "testing") == 0 && argc > 2 && distro == DISTRO_GENTOO &&
+    const int use = strcmp(cmd, "use") == 0;
+    if ((use || strcmp(cmd, "testing") == 0) && argc > 2 && distro == DISTRO_GENTOO &&
         (strcmp(argv[2], "apply") == 0 || strcmp(argv[2], "list") == 0 || strcmp(argv[2], "remove") == 0)) {
-        return testingCommand(argv[2], argv + 3);
+        return entriesCommand(use ? FILE_USE : FILE_KEYWORDS, argv[2], argv + 3);
     }
     int news = strcmp(cmd, "news") == 0;
     if (news || strcmp(cmd, "overlay") == 0) {

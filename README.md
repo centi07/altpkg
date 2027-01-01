@@ -214,22 +214,46 @@ altpkg overlay add my-overlay git https://example.org/my-overlay.git
 
 `testing <package>...` accepts versions of the testing branch (like `~amd64`) for
 packages that have no stable version, and for everything they need. It shows the list,
-asks, and adds it to `/etc/portage/package.accept_keywords/packages`, grouped by
-category and without versions:
+asks, and adds it to `/etc/portage/package.accept_keywords/packages`, without versions.
+The heading has the package and its repository or overlay:
 
 ```
-## games-action
+## games-action/abuse:gentoo
 games-action/abuse ~amd64
 ```
 
 So later testing versions are accepted too. The rest of the file stays as it is. With
 `-p` it only shows the list, and `-y` does not ask. If a package also needs other USE
-flags, a license or something masked, it says so and changes nothing.
+flags, a license or something masked, it says so and changes nothing. For USE flags there
+is `altpkg use`.
 
 After you remove such a package, its entry stays in the file. `testing list` shows all
 entries and marks those that are not installed, and `testing remove <package>...` takes
 them out again, with the heading if nothing is left below it. It uninstalls nothing. An
 entry with a version or a slot has to be written as in the file, in quotes.
+
+### USE flags
+
+`use <package>...` asks emerge which USE flags a package and its dependencies need, shows
+them together with the installed packages that would be installed again, asks, and sets
+them in `/etc/portage/package.use/packages`:
+
+```
+## net-libs/gnutls:gentoo
+net-libs/gnutls pkcs11 tools
+```
+
+If the file already has a line for the package, the flags go there and its other flags
+stay. Testing versions that are needed too are accepted at the same time. `-p`, `-y`,
+`use list` and `use remove <package>...` work like those of `testing`; `use remove` takes
+out all lines of the package. Licenses and masked packages are still up to you.
+
+Portage does not tell which flags are missing if `EMERGE_DEFAULT_OPTS` has
+`--binpkg-respect-use=y`. altpkg leaves it out for this question only, which does not
+change what emerge chooses. `--binpkg-respect-use=n` stays, as it does.
+
+After `remove` and `purge` with package names altpkg shows the entries that are left in
+these two files and asks whether to remove them too. With `-y` they stay.
 
 ### News
 
@@ -315,6 +339,17 @@ Portage. It and `installed` are `null` for entries that are not for a single pac
   {"name": "games-action/abuse", "keyword": "~amd64", "group": "games-action", "installed": false}
 ]
 ```
+
+`altpkg use --json <package>` prints everything that is needed. `keyword` and `use` are
+`null` if there is nothing to change, for packages that are only installed again:
+
+```json
+[
+  {"name": "net-libs/gnutls", "version": "3.8.13", "repository": "gentoo", "keyword": null, "use": "pkcs11 tools", "rebuild": true, "source": "source"}
+]
+```
+
+`altpkg use list --json` is like `testing list --json`, with `use` instead of `keyword`.
 
 `altpkg category --json` prints the names of the categories.
 

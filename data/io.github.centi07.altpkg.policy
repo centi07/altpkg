@@ -50,4 +50,19 @@
     <annotate key="org.freedesktop.policykit.exec.path">@BINDIR@/altpkg</annotate>
     <annotate key="org.freedesktop.policykit.exec.argv1">testing</annotate>
   </action>
+  <!-- Only for "pkexec altpkg use ...", which writes package.use and package.accept_keywords -->
+  <action id="io.github.centi07.altpkg.use">
+    <description>Change USE flags and accepted testing versions of packages</description>
+    <description xml:lang="pl">Zmiana flag USE i dozwolonych pakietów testowych</description>
+    <message>Authentication is required to change USE flags and accepted testing versions of packages</message>
+    <message xml:lang="pl">Zmiana flag USE i dozwolonych pakietów testowych wymaga uwierzytelnienia</message>
+    <icon_name>preferences-system</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">@BINDIR@/altpkg</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">use</annotate>
+  </action>
 </policyconfig>
