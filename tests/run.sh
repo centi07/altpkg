@@ -15,7 +15,11 @@ cat > "$work/stub" <<'STUB'
 #!/bin/sh
 name=${0##*/}
 case "$name $*" in
-    "portageq get_repos /") echo "${REPOS:-gentoo guru}"; exit 0 ;;
+    "portageq get_repos /")
+        if [ -e "$log.dropped" ]; then echo "gentoo guru"; else echo "gentoo guru x"; fi
+        exit 0 ;;
+    "eselect repository disable "*|"eselect repository remove "*) : > "$log.dropped" ;;
+    "emerge --sync"*) [ -z "$HOOK" ] || echo updated >> "$EIX_DB" ;;  # like eix-postsync
     "eselect modules has repository") exit "${NO_MODULE:-0}" ;;
     "pacman -Qdtq") printf "$ORPHANS"; exit 0 ;;
     "pacman -Q aur") exit 0 ;;
@@ -54,6 +58,7 @@ expect() {
     shift 2
     count=$((count + 1))
     : > "$log"
+    rm -f "$log.dropped"
     (cd "$work/cwd" && PATH=$work/bin exec "$altpkg" "$@") > "$work/out" 2>&1
     got_code=$?
     got=$(cat "$log")
@@ -114,7 +119,18 @@ export FAIL=emerge FAIL_CODE=7
 expect 7 "${R}emerge [--ask] [--verbose] [a]" install a
 expect 7 "${R}emerge [--ask] [--verbose] [--depclean] [a]" purge a
 expect 7 "${R}emerge [--sync]" update
+FAIL_CODE=130 expect 130 "${R}emerge [--ask] [--verbose] [a]" install a
+says "Install interrupted"
+FAIL_CODE=255 expect 255 "${R}emerge [--ask] [--verbose] [a]" install a
+says "Install failed (exit code 255)"
 unset FAIL FAIL_CODE
+
+# a Portage hook may have updated the eix database already
+HOOK=1 EIX_DB=$work/eix.db expect 0 "${R}emerge [--sync]" update  # creates it
+HOOK=1 EIX_DB=$work/eix.db expect 0 "${R}emerge [--sync]" update  # changes it
+HOOK=1 EIX_DB=$work/eix.db expect 0 "${R}emerge [--sync] [x]" overlay sync x
+EIX_DB=$work/eix.db expect 0 "${R}emerge [--sync]$sync_done" update
+EIX_DB=$work/missing.db expect 0 "${R}emerge [--sync]$sync_done" update
 
 # search and queries
 expect 0 "eix [a]" search a
@@ -139,7 +155,9 @@ expect 0 "${R}eselect [repository] [disable] [x]$sync_done" overlay disable x
 expect 0 "${R}eselect [repository] [remove] [-f] [x]$sync_done" overlay remove -f x
 expect 1 "${R}eselect [repository] [remove] [guru]$sync_done" overlay remove guru
 says "still enabled"
-expect 0 "${R}eselect [repository] [remove] [gur]$sync_done" overlay remove gur
+expect 1 "" overlay remove gur
+says "'gur' is not enabled"
+expect 1 "" overlay disable x typo
 expect 0 "${R}emerge [--sync] [x]$sync_done" overlay sync x
 expect 0 "${R}emerge [--sync]$sync_done" overlay sync
 expect 1 "" overlay enable 12

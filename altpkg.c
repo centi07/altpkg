@@ -236,7 +236,7 @@ static int capture(Args args, char* buffer, size_t size) {
 
 // Print a message if a package manager action failed, and pass the code on
 static int report(const char* action, int result) {
-    if (result > 128) {
+    if (result > 128 && result <= 128 + 64) {  // killed by a signal; 255 is a plain error
         fprintf(stderr, "%s interrupted.\n", action);
     } else if (result != 0) {
         fprintf(stderr, "Error: %s failed (exit code %d).\n", action, result);
@@ -430,12 +430,34 @@ static int updateEixDatabase(void) {
     return report("eix-update", runRoot(ARGS("eix-update")));
 }
 
-// Sync the given repositories, or all of them if there are no names
+// Store the path of the eix database. Returns 0 on success.
+static int eixDatabasePath(char* path, size_t size) {
+    if (capture(ARGS("eix", "--print", "EIX_CACHEFILE"), path, size) != 0) return 1;
+    path[strcspn(path, "\n")] = '\0';
+    return path[0] ? 0 : 1;
+}
+
+// Sync the given repositories, or all of them if there are no names.
+// The eix package installs a Portage hook that runs eix-update after a sync, so
+// run it here only if the database is still the same as before.
 static int gentooSync(const Args* names) {
+    char path[4096];
+    struct stat before, after;
+    int known = commandExists("eix-update") && eixDatabasePath(path, sizeof(path)) == 0;
+    int existed = known && stat(path, &before) == 0;
+
     Args args = ARGS("emerge", "--sync");
     if (names) addAll(&args, names);
     int result = report("Sync", runRoot(args));
-    return result != 0 ? result : updateEixDatabase();
+    if (result != 0) return result;
+
+    if (known && stat(path, &after) == 0 &&
+        (!existed || before.st_ino != after.st_ino || before.st_size != after.st_size ||
+         before.st_mtim.tv_sec != after.st_mtim.tv_sec ||
+         before.st_mtim.tv_nsec != after.st_mtim.tv_nsec)) {
+        return 0;
+    }
+    return updateEixDatabase();
 }
 
 // eix exits with 1 both for "no matches" and for a missing database
@@ -443,11 +465,8 @@ static int runEix(Args args) {
     int result = run(args);
     if (result == 1) {
         char path[4096];
-        if (capture(ARGS("eix", "--print", "EIX_CACHEFILE"), path, sizeof(path)) == 0) {
-            path[strcspn(path, "\n")] = '\0';
-            if (path[0] && access(path, R_OK) != 0) {
-                fprintf(stderr, "Error: No readable eix database. Create it with: altpkg update\n");
-            }
+        if (eixDatabasePath(path, sizeof(path)) == 0 && access(path, R_OK) != 0) {
+            fprintf(stderr, "Error: No readable eix database. Create it with: altpkg update\n");
         }
     }
     return result;
@@ -515,25 +534,36 @@ static int checkOverlayNames(const Args* names) {
     return 0;
 }
 
-// disable/remove: eselect may exit with 0 even if it refused, so check repos.conf
+// Check that all overlays are enabled, or that none of them is
+static int checkEnabled(const Args* names, int wanted) {
+    static char repos[65536];
+    if (capture(ARGS("portageq", "get_repos", "/"), repos, sizeof(repos)) != 0) {
+        fprintf(stderr, "Error: Cannot read the list of repositories.\n");
+        return 1;
+    }
+    int result = 0;
+    for (size_t i = 0; i < names->count; i++) {
+        if (containsWord(repos, names->items[i]) != wanted) {
+            fprintf(stderr, "Error: Overlay '%s' is %s enabled.\n", names->items[i],
+                    wanted ? "not" : "still");
+            result = 1;
+        }
+    }
+    return result;
+}
+
+// disable/remove: eselect may exit with 0 even if it refused or did not know the
+// name, so check the list of repositories before and after
 static int overlayDrop(const char* action, const Options* opts) {
+    if (checkEnabled(&opts->names, 1) != 0) return 1;
+
     Args args = ARGS("eselect", "repository", action);
     if (opts->force) addArg(&args, "-f");
     addAll(&args, &opts->names);
     int result = report("eselect repository", runRoot(args));
     if (result != 0) return result;
 
-    static char repos[65536];
-    if (capture(ARGS("portageq", "get_repos", "/"), repos, sizeof(repos)) != 0) {
-        fprintf(stderr, "Error: Cannot verify the list of repositories.\n");
-        result = 1;
-    }
-    for (size_t i = 0; i < opts->names.count; i++) {
-        if (containsWord(repos, opts->names.items[i])) {
-            fprintf(stderr, "Error: Overlay '%s' is still enabled.\n", opts->names.items[i]);
-            result = 1;
-        }
-    }
+    result = checkEnabled(&opts->names, 0);
     int updated = updateEixDatabase();
     return result != 0 ? result : updated;
 }

@@ -86,7 +86,7 @@ altpkg update   # also builds the eix database
 | `remove <package>...` | `emerge --depclean` | `apt remove` | `pacman -R` |
 | `purge <package>...` | `emerge --depclean`, then orphans | `apt purge --autoremove` | `pacman -Rns` |
 | `purge` (orphans only) | `emerge --depclean` | `apt autoremove --purge` | `pacman -Rns` on `-Qdt` |
-| `update` | `emerge --sync`, `eix-update` | `apt update` | `pacman -Sy` |
+| `update` | `emerge --sync`, `eix-update` if no Portage hook ran it | `apt update` | `pacman -Sy` |
 | `upgrade` | `emerge -uDN @world` | `apt upgrade` | `pacman -Syu` |
 | `search <pattern>` | `eix` | `apt-cache search` | `pacman -Ss` |
 | `info <package>` | `eix -ve` | `apt show` | `pacman -Qi` or `-Si` |
