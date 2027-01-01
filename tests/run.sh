@@ -31,6 +31,7 @@ case "$name $*" in
     "eselect repository list"*) [ -z "$JSON" ] || {
         printf 'Available repositories:\n  [1]   one * (https://one.org/a_(b))\n  [27]  two (https://two.org)\n'
         printf '  [155] mine @\n  [156] moved # (https://m.org)\n'; } ;;
+    "glsa-check --nocolor --emergelike --pretend affected") printf '%s\n' "$ADVICE" ;;
     "portageq envvar PORTAGE_TMPDIR") echo "${TMPDIR_VAR-$FAKE}"; exit 0 ;;
     "portageq envvar PKGDIR") echo "$FAKE/binpkgs"; exit 0 ;;
     "emerge --pretend --color=n --nospinner --update --deep --newuse @world")
@@ -44,7 +45,7 @@ case "$name $*" in
         printf '%s\n' "These are the packages that would be merged, in order:"
         printf '%s\n' "$HOLD" >&2; exit 0 ;;
     "portageq repositories_configuration /") [ -z "$NO_REPOS" ] || exit 1
-        printf '[DEFAULT]\nmain-repo = gentoo\n\n[gentoo]\nauto-sync = yes\nlocation = /repos/gentoo\n\n[x]\nlocation = /repos/x\n'; exit 0 ;;
+        printf '[DEFAULT]\nmain-repo = gentoo\n\n[gentoo]\nauto-sync = yes\nlocation = /repos/gentoo\n\n[x]\nlocation = /repos/x\n\n[mine]\nlocation = /repos/mine\n\n[moved]\nlocation = /repos/moved\n'; exit 0 ;;
     "portageq envvar ARCH") echo "${ARCH_VAR-amd64}"; exit 0 ;;
     "portageq envvar EMERGE_DEFAULT_OPTS") printf '%s\n' "$OPTS_VAR"; exit 0 ;;
     "emerge --pretend --verbose --color=n --nospinner --autounmask=y --autounmask-write=n --autounmask-backtrack=y --oneshot "*)
@@ -156,7 +157,7 @@ export ALTPKG_ROOT="$work/root"
 export TMPDIR="$work/tmp"
 mkdir "$TMPDIR"
 export XDG_CACHE_HOME=/nonexistent  # nothing is kept, except in the tests of that
-for tool in emerge eix eix-update equery eselect portageq apt apt-cache dpkg pacman pactree \
+for tool in glsa-check emerge eix eix-update equery eselect portageq apt apt-cache dpkg pacman pactree \
     dpkg-query apt-get paccache pgrep du find eclean-dist eclean-pkg eclean-kernel \
     dispatch-conf pacdiff; do
     cp "$work/stub" "$work/bin/$tool"
@@ -475,11 +476,20 @@ restore
 # overlays
 expect 0 "eselect [repository] [list] [-i]" overlay
 expect 0 "eselect [repository] [list]" overlay list -a
+mkdir -p "$work/root/var/db/pkg/o/a-1" "$work/root/var/db/pkg/o/a-2-r1" "$work/root/var/db/pkg/o/b-x-1" "$work/root/var/db/pkg/o/-MERGING-c-1" \
+    "$work/root/repos/mine/.git" "$work/root/repos/moved/.git"
+echo mine | tee "$work/root/var/db/pkg/o/a-1/repository" "$work/root/var/db/pkg/o/a-2-r1/repository" "$work/root/var/db/pkg/o/-MERGING-c-1/repository" > /dev/null
+echo two > "$work/root/var/db/pkg/o/b-x-1/repository"
+touch -d @1000 "$work/root/repos/mine/.git/HEAD" "$work/root/repos/moved/.git/HEAD"
+touch -d @2000 "$work/root/repos/mine/.git/FETCH_HEAD"
 JSON=1 expect 0 "" overlay list --json -a
-prints '  {"name": "one", "enabled": true, "official": true, "homepage": "https://one.org/a_(b)"},
-  {"name": "two", "enabled": false, "official": true, "homepage": "https://two.org"},
-  {"name": "mine", "enabled": true, "official": false, "homepage": null},
-  {"name": "moved", "enabled": true, "official": true, "homepage": "https://m.org"}'
+prints '  {"name": "one", "enabled": true, "official": true, "homepage": "https://one.org/a_(b)", "synced": null, "packages": []},
+  {"name": "two", "enabled": false, "official": true, "homepage": "https://two.org", "synced": null, "packages": ["o/b-x"]},
+  {"name": "mine", "enabled": true, "official": false, "homepage": null, "synced": 2000, "packages": ["o/a"]},
+  {"name": "moved", "enabled": true, "official": true, "homepage": "https://m.org", "synced": 1000, "packages": []}'
+NO_REPOS=1 JSON=1 expect 0 "" overlay list --json
+says '"homepage": null, "synced": null, "packages": ["o/a"]'
+rm -r "$work/root/var/db/pkg/o" "$work/root/repos/mine" "$work/root/repos/moved"
 FAIL=eselect expect 1 "" overlay list -j
 says "Cannot read the list of overlays"
 expect 0 "" distro
@@ -546,6 +556,43 @@ says "Cannot read the list of repositories"
 mkdir -p "$lists"
 expect 0 "eselect [news] [read] [--quiet] [new]" news mark
 rm -r "$work/root/var/lib/gentoo" "$work/root/repos"
+
+# security advisories
+mkdir -p "$work/root/repos/gentoo/metadata/glsa"
+printf '<glsa id="202601-01">\n<title>A &amp; B: Bad</title>\n<synopsis>Some\n  text.</synopsis>\n<announced>2026-01-02</announced>\n<impacts/><impact type="high">\n<p>One</p>\n<p>two.</p></impact>\n</glsa>\n' \
+    > "$work/root/repos/gentoo/metadata/glsa/glsa-202601-01.xml"
+ADVICE='Checking GLSA 202601-01
+>>> The following updates will be performed for this GLSA:
+>>> Updates that will be performed:
+     a/b-2-r1 (vulnerable: a/b-1, a/b-1.5-r3)
+>>> No upgrade path exists for these packages:
+     c/d-x-3
+
+
+Checking GLSA 202602-02
+>>> The following updates will be performed for this GLSA:
+>>> Updates that will be performed:
+     e/f-9 (vulnerable: e/f-8)
+
+'
+export ADVICE
+expect 0 "" security
+says "GLSA 202601-01: A & B: Bad (high, 2026-01-02)"
+says "  a/b 1.5-r3, fixed in 2-r1"
+says "  c/d-x 3, no version with a fix can be installed"
+says "GLSA 202602-02: no description (unknown severity, unknown date)"
+expect 0 "" security --json
+prints '  {"id": "202601-01", "title": "A & B: Bad", "severity": "high", "date": "2026-01-02", "synopsis": "Some text.", "impact": "One two.", "workaround": null, "packages": [{"name": "a/b", "version": "1", "fixed": "2-r1"}, {"name": "a/b", "version": "1.5-r3", "fixed": "2-r1"}, {"name": "c/d-x", "version": "3", "fixed": null}]},
+  {"id": "202602-02", "title": null, "severity": null, "date": null, "synopsis": null, "impact": null, "workaround": null, "packages": [{"name": "e/f", "version": "8", "fixed": "9"}]}'
+FAIL=glsa-check expect 1 "" security -j
+says "glsa-check failed"
+ADVICE= expect 0 "" security
+says "No security advisory"
+ADVICE= expect 0 "" security -j
+says "[]"
+expect 1 "" security x
+unset ADVICE
+rm -r "$work/root/repos/gentoo/metadata/glsa"
 
 # history, from the log of emerge
 mkdir -p "$work/root/var/log"

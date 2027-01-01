@@ -33,7 +33,7 @@ typedef enum {
     CMD_INSTALL, CMD_REMOVE, CMD_PURGE, CMD_UPDATE, CMD_UPGRADE, CMD_SEARCH,
     CMD_INFO, CMD_LIST, CMD_FILES, CMD_OWNER, CMD_DEPENDS,
     CMD_CLEAN, CMD_CONFIG, CMD_CATEGORY, CMD_TESTING, CMD_USE,
-    CMD_HISTORY, CMD_LOGS
+    CMD_HISTORY, CMD_LOGS, CMD_SECURITY
 } CommandId;
 
 // NULL-terminated argument vector for a child process
@@ -160,6 +160,7 @@ static const Setting SETTINGS[] = {
     {"gui.show_held", "yes no", 0, 0, "yes"},
     {"gui.config_reminder", "yes no", 0, 0, "yes"},
     {"gui.news_reminder", "yes no", 0, 0, "yes"},
+    {"gui.security_reminder", "yes no", 0, 0, "yes"},
     {"gui.tray", "yes no", 0, 0, "no"},
     {"gui.check_hours", NULL, 1, 168, "6"},
     {"gui.close_terminal", "yes no", 0, 0, "no"},
@@ -1948,6 +1949,53 @@ static int overlayDrop(const char* action, const Options* opts) {
     return result != 0 ? result : updated;
 }
 
+static char* makeText(const char* format, ...);
+static char* cutAtom(char* atom);
+static const char* repositoryDirectory(const Args* lines, const char* name);
+
+static int compareTexts(const void* a, const void* b) {
+    return strcmp(*(const char* const*)a, *(const char* const*)b);
+}
+
+// The installed packages with the repository they came from, sorted, as "repository category/name"
+static void installedRepositories(Args* result) {
+    char pattern[4096];
+    glob_t files;
+    if (!systemPath(pattern, sizeof(pattern), "/var/db/pkg/*/*/repository")) return;
+    if (glob(pattern, 0, NULL, &files) != 0) return;
+    for (size_t i = 0; i < files.gl_pathc; i++) {
+        char* path = files.gl_pathv[i];
+        char repository[256] = "";
+        FILE* file = fopen(path, "r");
+        if (file && !fgets(repository, sizeof(repository), file)) repository[0] = '\0';
+        if (file) fclose(file);
+        repository[strcspn(repository, " \n")] = '\0';
+        *strrchr(path, '/') = '\0';
+        char* name = strrchr(path, '/');
+        do name--; while (*name != '/');
+        // A directory like "-MERGING-name-1" is there while a package is being installed
+        if (!*repository || strstr(name, "/-MERGING-") || !cutAtom(++name)) continue;
+        addArg(result, makeText("%s %s", repository, name));
+    }
+    globfree(&files);
+    if (result->count > 1) qsort(result->items, result->count, sizeof(*result->items), compareTexts);
+}
+
+// When a repository was last synced, 0 if that is not known. Only git leaves a reliable trace:
+// FETCH_HEAD is written by every sync, also without news, but not yet by the first one.
+static long long lastSync(const char* directory) {
+    static const char* const files[] = {"FETCH_HEAD", "HEAD"};
+    for (size_t i = 0; directory && i < 2; i++) {
+        char path[8192];
+        struct stat info;
+        char* file = makeText("%s/.git/%s", directory, files[i]);
+        const int found = systemPath(path, sizeof(path), file) && stat(path, &info) == 0;
+        free(file);
+        if (found) return (long long)info.st_mtime;
+    }
+    return 0;
+}
+
 // Parse "[1] name * (homepage)". The marks are * for enabled overlays, # for
 // enabled with another address than in the official list, @ for not on that list.
 static int overlayJson(Args args) {
@@ -1958,7 +2006,12 @@ static int overlayJson(Args args) {
         free(output);
         return result;
     }
-    char* text = output;
+    char *text = output, *configuration;
+    Args installed = {0}, lines = {0};
+    installedRepositories(&installed);
+    captureAll(ARGS("portageq", "repositories_configuration", "/"), 1, &configuration);
+    char* rest = configuration;
+    for (char* line; (line = nextField(&rest, '\n'));) addArg(&lines, line);
     int count = 0;
     printf("[");
     for (char* line; (line = nextField(&text, '\n'));) {
@@ -1980,9 +2033,29 @@ static int overlayJson(Args args) {
         printf(", \"enabled\": %s, \"official\": %s", mark == ' ' ? "false" : "true",
                mark == '@' ? "false" : "true");
         printJsonField("homepage", orNull(homepage));
-        printf("}");
+        const long long synced = mark == ' ' ? 0 : lastSync(repositoryDirectory(&lines, name));
+        if (synced > 0) {
+            printf(", \"synced\": %lld", synced);
+        } else {
+            printf(", \"synced\": null");
+        }
+        printf(", \"packages\": [");
+        const size_t length = strlen(name);
+        int packages = 0;
+        for (size_t i = 0; i < installed.count; i++) {
+            const char* item = installed.items[i];
+            if (strncmp(item, name, length) != 0 || item[length] != ' ') continue;
+            if (i > 0 && strcmp(item, installed.items[i - 1]) == 0) continue;  // another slot
+            if (packages++ > 0) printf(", ");
+            printJsonString(item + length + 1, strlen(item + length + 1));
+        }
+        printf("]}");
     }
     printf("%s]\n", count > 0 ? "\n" : "");
+    for (size_t i = 0; i < installed.count; i++) free((char*)installed.items[i]);
+    freeArgs(&installed);
+    freeArgs(&lines);
+    free(configuration);
     free(output);
     return 0;
 }
@@ -3043,16 +3116,10 @@ static int tryEntries(OpenFile* files, const Args* packages) {
     return result;
 }
 
-// What metadata.xml says about a flag, without tags: <flag name="x">Text with <pkg>a/b</pkg></flag>
-static char* localDescription(const char* xml, const char* flag) {
+// The text between two places in XML without tags, on a single line
+static char* xmlText(const char* text, const char* end) {
     static const char* const entities[][2] = {{"&lt;", "<"}, {"&gt;", ">"}, {"&quot;", "\""}, {"&apos;", "'"}, {"&amp;", "&"}};
-    char* start = makeText("<flag name=\"%s\"", flag);
-    const char* text = xml ? strstr(xml, start) : NULL;
-    free(start);
-    const char* end = text ? strstr(text, "</flag>") : NULL;
-    text = text ? strchr(text, '>') : NULL;
-    if (!text || !end || text > end) return NULL;
-    char* result = makeText("%.*s", (int)(end - text - 1), text + 1);
+    char* result = makeText("%.*s", (int)(end - text), text);
     char* out = result;
     for (const char* in = result; *in;) {
         if (*in == '<') {
@@ -3072,6 +3139,16 @@ static char* localDescription(const char* xml, const char* flag) {
     while (out > result && out[-1] == ' ') out--;
     *out = '\0';
     return result;
+}
+
+// What metadata.xml says about a flag: <flag name="x">Text with <pkg>a/b</pkg></flag>
+static char* localDescription(const char* xml, const char* flag) {
+    char* start = makeText("<flag name=\"%s\"", flag);
+    const char* text = xml ? strstr(xml, start) : NULL;
+    free(start);
+    const char* end = text ? strstr(text, "</flag>") : NULL;
+    text = text ? strchr(text, '>') : NULL;
+    return text && end && text < end ? xmlText(text + 1, end) : NULL;
 }
 
 // What a file like use.desc says, with lines like "flag - Text"
@@ -3657,6 +3734,126 @@ static int newsCommand(char** argv) {
     freeArgs(&opts.names);
     freeArgs(&opts.extra);
     return result;
+}
+
+/* ---------- Gentoo security ---------- */
+
+// The text of the first element with this name, NULL if there is none
+static char* xmlElement(const char* xml, const char* name) {
+    char *open = makeText("<%s", name), *close = makeText("</%s>", name);
+    const size_t length = strlen(open);
+    const char* text = xml;
+    while (text && (text = strstr(text, open)) && !strchr("> \t\n", text[length])) text += length;
+    const char* end = text ? strstr(text, close) : NULL;
+    text = end ? strchr(text, '>') : NULL;
+    free(open);
+    free(close);
+    return text && text < end ? xmlText(text + 1, end) : NULL;
+}
+
+// How bad it is, from <impact type="high">
+static char* adviceSeverity(const char* xml) {
+    const char* text = xml ? strstr(xml, "<impact type=\"") : NULL;
+    if (!text) return NULL;
+    text += strlen("<impact type=\"");
+    return makeText("%.*s", (int)strcspn(text, "\""), text);
+}
+
+// Security advisories (GLSA) of Gentoo for the installed packages. glsa-check prints for each:
+//   Checking GLSA 202612-02
+//   >>> Updates that will be performed:
+//        sys-apps/portage-3.0.84 (vulnerable: sys-apps/portage-3.0.80)
+//   >>> No upgrade path exists for these packages:
+//        a/b-1, c/d-2
+static int gentooSecurity(const Options* opts) {
+    if (requireTool("glsa-check", "sys-apps/portage") != 0) return 1;
+    char *output, *repositories = NULL;
+    // --emergelike: the newest version with the fix, like in an update
+    int result = captureAll(ARGS("glsa-check", "--nocolor", "--emergelike", "--pretend", "affected"), 1, &output);
+    if (result != 0) {
+        fprintf(stderr, "Error: glsa-check failed. This shows why: glsa-check --list affected\n");
+        if (opts->json) printf("[]\n");
+        free(output);
+        return result;
+    }
+    Args lines = {0};
+    int count = 0, packages = 0;
+    if (opts->json) printf("[");
+    char* rest = output;
+    for (char* line; (line = nextField(&rest, '\n'));) {
+        static const char header[] = "Checking GLSA ";
+        if (strncmp(line, header, strlen(header)) == 0) {
+            const char* id = line + strlen(header);
+            if (!repositories) {
+                captureAll(ARGS("portageq", "repositories_configuration", "/"), 1, &repositories);
+                char* text = repositories;
+                for (char* next; (next = nextField(&text, '\n'));) addArg(&lines, next);
+            }
+            const char* directory = repositoryDirectory(&lines, "gentoo");
+            char path[4096];
+            char* file = makeText("%s/metadata/glsa/glsa-%s.xml", directory ? directory : "/var/db/repos/gentoo", id);
+            char* xml = systemPath(path, sizeof(path), file) ? readText(path) : NULL;
+            char *title = xmlElement(xml, "title"), *severity = adviceSeverity(xml), *date = xmlElement(xml, "announced");
+            if (opts->json) {
+                static const char* const texts[] = {"synopsis", "impact", "workaround"};
+                printf("%s\n  {\"id\": ", count == 0 ? "" : "]},");
+                printJsonString(id, strlen(id));
+                printJsonField("title", title);
+                printJsonField("severity", severity);
+                printJsonField("date", date);
+                for (size_t i = 0; i < 3; i++) {
+                    char* text = xmlElement(xml, texts[i]);
+                    printJsonField(texts[i], text);
+                    free(text);
+                }
+                printf(", \"packages\": [");
+            } else {
+                printf("%sGLSA %s: %s (%s, %s)\n", count > 0 ? "\n" : "", id, title ? title : "no description",
+                       severity ? severity : "unknown severity", date ? date : "unknown date");
+            }
+            free(date);
+            free(severity);
+            free(title);
+            free(xml);
+            free(file);
+            count++;
+            packages = 0;
+        } else if (count > 0 && strncmp(line, "     ", 5) == 0) {
+            char *vulnerable = line + 5, *fixed = NULL;
+            char* middle = strstr(line, " (vulnerable: ");
+            if (middle) {
+                *middle = '\0';
+                fixed = cutAtom(vulnerable);
+                vulnerable = middle + strlen(" (vulnerable: ");
+                vulnerable[strcspn(vulnerable, ")")] = '\0';
+            }
+            for (char* name; (name = nextField(&vulnerable, ','));) {
+                name += strspn(name, " ");
+                const char* version = cutAtom(name);
+                if (!version) continue;
+                if (opts->json) {
+                    printf("%s{\"name\": ", packages++ > 0 ? ", " : "");
+                    printJsonString(name, strlen(name));
+                    printJsonField("version", version);
+                    printJsonField("fixed", fixed);
+                    printf("}");
+                } else if (fixed) {
+                    printf("  %s %s, fixed in %s\n", name, version, fixed);
+                } else {
+                    printf("  %s %s, no version with a fix can be installed\n", name, version);
+                }
+            }
+        }
+    }
+    if (opts->json) {
+        printf("%s]\n", count > 0 ? "]}\n" : "");
+    } else if (count == 0) {
+        printf("No security advisory of Gentoo is about the installed versions.\n");
+    }
+    freeArgs(&lines);
+    free(repositories);
+    free(output);
+    return 0;
 }
 
 /* ---------- Gentoo history ---------- */
@@ -4617,6 +4814,7 @@ static int runDebian(CommandId id, const Options* opts) {
         case CMD_USE:
         case CMD_HISTORY:
         case CMD_LOGS:
+        case CMD_SECURITY:
         case CMD_CONFIG:  break;
         case CMD_OWNER:
             for (size_t i = 0; i < opts->names.count; i++) {
@@ -4967,6 +5165,7 @@ static int runArch(CommandId id, const Options* opts) {
         case CMD_USE:
         case CMD_HISTORY:
         case CMD_LOGS:
+        case CMD_SECURITY:
         case CMD_CATEGORY: break;
     }
     return 1;
@@ -5164,7 +5363,7 @@ static void printHelp(void) {
         "  -a, --all              With -u: also newer versions that are held back (list)\n"
         "  -j, --json             Print JSON for other programs (search, info, list,\n"
         "                         config, category, news, testing, use, history,\n"
-        "                         logs, overlay list;\n"
+        "                         logs, security, overlay list;\n"
         "                         on Gentoo also files, depends, and install with -p)\n"
         "  --                     Pass everything after it to the package manager\n"
         "\n"
@@ -5197,6 +5396,8 @@ static void printHelp(void) {
         "  logs builds            List the logs of builds that failed or were interrupted\n"
         "  logs show <category/name-version>\n"
         "                         Show one of them\n"
+        "  security               Show installed packages with known security problems, and the\n"
+        "                         versions that fix them, from the advisories (GLSA) of Gentoo\n"
         "  overlay list [-a]      List enabled (-a: all available) overlays\n"
         "  overlay enable <name>...\n"
         "                         Enable and sync overlays from the official list\n"
@@ -5243,12 +5444,14 @@ static const Command COMMANDS[] = {
     {"use", CMD_USE, 1, ANY, 0, "bBspyj", "pyj"},
     {"history", CMD_HISTORY, 0, 1, 0, "aj", "aj"},
     {"logs", CMD_LOGS, 0, 2, 0, "aj", "aj"},
+    {"security", CMD_SECURITY, 0, 0, 0, "j", "j"},
 };
 
 static int runGentoo(CommandId id, const Options* opts) {
     if (id == CMD_CONFIG) return gentooConfig(opts);
     if (id == CMD_HISTORY) return gentooHistory(opts);
     if (id == CMD_LOGS) return gentooLogs(opts);
+    if (id == CMD_SECURITY) return gentooSecurity(opts);
     if (id == CMD_TESTING || id == CMD_USE) return gentooNeeds(opts, id == CMD_USE);
     if (opts->json && id == CMD_INSTALL) return printPlan(opts);
     if (opts->json && (id == CMD_FILES || id == CMD_DEPENDS)) return contentsJson(id, opts);
@@ -5271,6 +5474,7 @@ static int runGentoo(CommandId id, const Options* opts) {
         case CMD_USE:
         case CMD_HISTORY:
         case CMD_LOGS:
+        case CMD_SECURITY:
         case CMD_CATEGORY: break;
     }
     return 1;
@@ -5307,7 +5511,7 @@ static int runCommand(const Command* command, Distro distro, char** argv) {
         fprintf(stderr, "Error: '%s' is not supported on Arch: pacman knows no categories.\n", command->name);
         result = 1;
     } else if (result == 0 && (command->id == CMD_TESTING || command->id == CMD_USE || command->id == CMD_HISTORY ||
-                               command->id == CMD_LOGS) && distro != DISTRO_GENTOO) {
+                               command->id == CMD_LOGS || command->id == CMD_SECURITY) && distro != DISTRO_GENTOO) {
         fprintf(stderr, "Error: '%s' is only supported on Gentoo.\n", command->name);
         result = 1;
     } else if (result == 0 && command->id == CMD_CATEGORY && opts.names.count == 0) {
@@ -5425,7 +5629,7 @@ static int completeCommand(int count, char** words) {
     if (!name) {
         for (size_t i = 0; i < sizeof(COMMANDS) / sizeof(COMMANDS[0]); i++) {
             const CommandId id = COMMANDS[i].id;
-            if (!gentoo && (id == CMD_TESTING || id == CMD_USE || id == CMD_HISTORY || id == CMD_LOGS)) continue;
+            if (!gentoo && (id == CMD_TESTING || id == CMD_USE || id == CMD_HISTORY || id == CMD_LOGS || id == CMD_SECURITY)) continue;
             if (distro == DISTRO_ARCH && id == CMD_CATEGORY) continue;
             offer(COMMANDS[i].name, word);
         }

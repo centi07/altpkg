@@ -130,7 +130,7 @@ package `bash-completion`.
 | `-u`, `--upgradable` | `list` | Only packages with a newer version, as of the last `update` |
 | `-a`, `--all` | `list -u` | Also newer versions that are held back, on Gentoo with the packages that need the old one |
 | `-a`, `--all` | `history`, `logs` (Gentoo) | Everything instead of the newest 50 entries |
-| `-j`, `--json` | `install -p`, `files` and `depends` (Gentoo), `search`, `info`, `list`, `config`, `category`, `news`, `testing`, `use`, `history`, `logs` | Print JSON, see [Scripting](#scripting) |
+| `-j`, `--json` | `install -p`, `files` and `depends` (Gentoo), `search`, `info`, `list`, `config`, `category`, `news`, `testing`, `use`, `history`, `logs`, `security` | Print JSON, see [Scripting](#scripting) |
 
 Good to know:
 
@@ -279,6 +279,20 @@ these two files and asks whether to remove them too. With `-y` they stay.
 
 Marking needs root, or membership in the group `portage`.
 
+### Security
+
+`security` lists the installed packages with known security problems, and the versions that fix
+them. It takes a few seconds and uses `glsa-check` of Portage with the security advisories
+(GLSA) of Gentoo:
+
+```
+GLSA 202612-02: Portage: Remote code execution (high, 2026-12-31)
+  sys-apps/portage 3.0.80, fixed in 3.0.84
+```
+
+The advisories come with `altpkg update`. Gentoo does not write one for every problem, and not
+for packages from overlays, so an empty list is no promise.
+
 ### History
 
 `history` shows what was installed and removed, and how long it took, the newest at the end:
@@ -344,9 +358,12 @@ every distribution: an array of packages, also for `info`.
 
 ```json
 [
-  {"name": "guru", "enabled": true, "official": true, "homepage": "https://wiki.gentoo.org/wiki/Project:GURU"}
+  {"name": "guru", "enabled": true, "official": true, "homepage": "https://wiki.gentoo.org/wiki/Project:GURU", "synced": 1798786898, "packages": ["app-misc/example"]}
 ]
 ```
+
+`synced` is the time of the last sync in seconds since 1970, or `null` if it is not known, as
+for overlays that do not use git. `packages` are the installed packages that came from it.
 
 `disable` and `remove` need `-f` if `official` is `false`.
 
@@ -400,6 +417,15 @@ the version that is replaced:
 ```
 
 `altpkg use list --json` is like `testing list --json`, with `use` instead of `keyword`.
+
+`altpkg security --json` prints the advisories for installed packages. `fixed` is `null` if no
+version with a fix can be installed, and `severity` is `low`, `normal` or `high`:
+
+```json
+[
+  {"id": "202612-02", "title": "Portage: Remote code execution", "severity": "high", "date": "2026-12-31", "synopsis": "…", "impact": "…", "workaround": "…", "packages": [{"name": "sys-apps/portage", "version": "3.0.80", "fixed": "3.0.84"}]}
+]
+```
 
 `altpkg history --json [package]` prints the newest 50 entries, or all of them with `-a`, the
 newest first. `action` is `new`, `update`, `downgrade`, `reinstall` or `remove`, and
