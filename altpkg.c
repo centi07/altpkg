@@ -1,4 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
+#define _XOPEN_SOURCE 700  // realpath
 
 #include <dirent.h>
 #include <errno.h>
@@ -29,7 +30,7 @@ typedef enum {
 typedef enum {
     CMD_INSTALL, CMD_REMOVE, CMD_PURGE, CMD_UPDATE, CMD_UPGRADE, CMD_SEARCH,
     CMD_INFO, CMD_LIST, CMD_FILES, CMD_OWNER, CMD_DEPENDS,
-    CMD_CLEAN, CMD_CONFIG, CMD_CATEGORY
+    CMD_CLEAN, CMD_CONFIG, CMD_CATEGORY, CMD_TESTING
 } CommandId;
 
 // NULL-terminated argument vector for a child process
@@ -360,6 +361,21 @@ static int runRoot(Args args) {
     return asRoot(&args) == 0 ? run(args) : 1;
 }
 
+// Run altpkg itself as root. Frees args.
+static int runSelfAsRoot(Args args) {
+    char self[4096];
+    ssize_t length = readlink("/proc/self/exe", self, sizeof(self) - 1);
+    if (length <= 0) {
+        freeArgs(&args);
+        return 1;
+    }
+    self[length] = '\0';
+    Args full = ARGS(self);
+    addAll(&full, &args);
+    freeArgs(&args);
+    return runRoot(full);
+}
+
 // Run a command and store its whole stdout in a new string, which the caller
 // frees. Its stderr stays visible, is hidden if quiet is 1, or is stored too if it
 // is 2. With tied set, the command ends if altpkg is killed. Frees args.
@@ -646,6 +662,7 @@ typedef struct {
     const char* installedFrom;
     const char* available;
     const char* availableFrom;
+    const char* testing;  // Gentoo: a version of the testing branch, if no other is available
     const char* repository;
     const char* homepage;
     const char* description;
@@ -851,6 +868,7 @@ static int printJson(PackageList* list, int result) {
         printJsonField("repository", package->repository);
         printJsonField("homepage", package->homepage);
         printJsonField("description", package->description);
+        if (package->testing) printJsonField("testing", package->testing);
         if (package->category) printJsonField("category", package->category);
         if (package->held) {
             printf(", \"held\": true, \"held_by\": ");
@@ -1729,9 +1747,11 @@ static int gentooJson(CommandId id, const Options* opts) {
                      opts->upgradable
                          ? "<category>/<name>\\t<installedversions:ALTPKG_INSTALLED>\\t"
                            "<bestslotupgradeversions:ALTPKG_UPGRADE>\\t"
-                           "<bestversion:ALTPKG_REPOSITORY>\\t<homepage>\\t<description>\\n"
+                           "<bestversion:ALTPKG_REPOSITORY>\\t<bestversion*:ALTPKG_VERSION>\\t"
+                           "<bestversion*:ALTPKG_REPOSITORY>\\t<homepage>\\t<description>\\n"
                          : "<category>/<name>\\t<installedversions:ALTPKG_INSTALLED>\\t"
                            "<bestversion:ALTPKG_VERSION>\\t<bestversion:ALTPKG_REPOSITORY>\\t"
+                           "<bestversion*:ALTPKG_VERSION>\\t<bestversion*:ALTPKG_REPOSITORY>\\t"
                            "<homepage>\\t<description>\\n");
     if (opts->upgradable) {
         addEixUpgradable(&args);
@@ -1762,6 +1782,12 @@ static int gentooJson(CommandId id, const Options* opts) {
         package->installed = nextField(&line, '\t');
         package->available = orNull(nextField(&line, '\t'));
         package->repository = orNull(nextField(&line, '\t'));
+        const char* testing = orNull(nextField(&line, '\t'));
+        const char* testingRepository = orNull(nextField(&line, '\t'));
+        if (!package->available && testing) {
+            package->testing = testing;
+            package->repository = testingRepository;
+        }
         char* homepages = nextField(&line, '\t');
         package->homepage = orNull(nextField(&homepages, ' '));
         package->description = orNull(line);
@@ -2018,6 +2044,267 @@ done:
     return result;
 }
 
+/* ---------- Gentoo testing branch ---------- */
+
+// Read a text file, at most 1 MiB. The caller frees the result, NULL if it cannot be read.
+static char* readText(const char* path) {
+    const size_t size = 1 << 20;
+    FILE* file = fopen(path, "r");
+    char* text = file ? malloc(size + 1) : NULL;
+    if (text) text[fread(text, 1, size, file)] = '\0';
+    if (file) fclose(file);
+    return text;
+}
+
+// "category/name" without anything that has a meaning in the files of Portage
+static int isPackageName(const char* name) {
+    const char* slash = strchr(name, '/');
+    return slash && slash != name && slash[1] != '\0' && !strchr("-.", name[0]) && !strchr("-.", slash[1]) &&
+           strspn(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+_.-/") == strlen(name) &&
+           !strchr(slash + 1, '/');
+}
+
+// The file for new keywords: 'packages', if package.accept_keywords is a directory
+static int keywordsPath(char* path, size_t size) {
+    if (!systemPath(path, size, "/etc/portage/package.accept_keywords")) return 0;
+    struct stat st;
+    if (stat(path, &st) == 0 && !S_ISDIR(st.st_mode)) return 1;
+    return systemPath(path, size, "/etc/portage/package.accept_keywords/packages");
+}
+
+static void insertLine(Args* lines, size_t index, char* line) {
+    addArg(lines, line);
+    memmove(&lines->items[index + 1], &lines->items[index], (lines->count - 1 - index) * sizeof(*lines->items));
+    lines->items[index] = line;
+}
+
+// Whether a line of the file already accepts the keyword for the package
+static int acceptsKeyword(const char* line, const char* package, const char* keyword) {
+    char text[1024];
+    snprintf(text, sizeof(text), "%.*s", (int)strcspn(line, "#"), line);
+    char* rest = text + strspn(text, " \t");
+    size_t length = strcspn(rest, " \t");
+    if (length != strlen(package) || strncmp(rest, package, length) != 0) return 0;
+    rest += length;
+    // Without a keyword Portage takes the testing one
+    return rest[strspn(rest, " \t")] == '\0' || containsWord(rest, keyword);
+}
+
+// Add "category/name keyword" to the section "## category", or to a new one at the
+// end. Everything else stays as it is.
+static void addKeyword(Args* lines, const char* package, const char* keyword) {
+    for (size_t i = 0; i < lines->count; i++) {
+        if (acceptsKeyword(lines->items[i], package, keyword)) return;
+    }
+    char* line = malloc(strlen(package) + strlen(keyword) + 2);
+    char* heading = malloc(strlen(package) + 4);
+    if (!line || !heading) {
+        fprintf(stderr, "Error: Out of memory.\n");
+        exit(1);
+    }
+    sprintf(line, "%s %s", package, keyword);
+    sprintf(heading, "## %.*s", (int)strcspn(package, "/"), package);
+    size_t i = 0;
+    while (i < lines->count) {
+        const char* text = lines->items[i];
+        size_t length = strlen(heading);
+        if (strncmp(text, heading, length) == 0 && text[length + strspn(text + length, " \t")] == '\0') break;
+        i++;
+    }
+    if (i < lines->count) {
+        free(heading);
+        i++;
+        while (i < lines->count && lines->items[i][strspn(lines->items[i], " \t")] != '\0' &&
+               strncmp(lines->items[i], "##", 2) != 0) {
+            i++;
+        }
+        insertLine(lines, i, line);
+        return;
+    }
+    if (lines->count > 0 && *lines->items[lines->count - 1]) addArg(lines, strdup(""));
+    addArg(lines, heading);
+    addArg(lines, line);
+}
+
+static int writeKeywords(const Args* names, const char* keyword) {
+    char path[4096], directory[4096], temporary[4200];
+    if (!keywordsPath(path, sizeof(path))) return 1;
+    char* target = realpath(path, NULL);  // it may be a link
+    if (target) snprintf(path, sizeof(path), "%s", target);
+    free(target);
+    snprintf(directory, sizeof(directory), "%.*s", (int)(strrchr(path, '/') - path), path);
+    umask(022);
+    mkdir(directory, 0755);  // may exist
+
+    struct stat st;
+    int exists = stat(path, &st) == 0;
+    char* text = exists ? readText(path) : NULL;
+    if (exists && (!text || strlen(text) != (size_t)st.st_size)) {
+        fprintf(stderr, "Error: Cannot read %s\n", path);
+        free(text);
+        return 1;
+    }
+    Args lines = {0};
+    char* rest = text;
+    for (char* line; (line = nextField(&rest, '\n'));) {
+        if (rest || *line) addArg(&lines, strdup(line));
+    }
+    size_t before = lines.count;
+    for (size_t i = 0; i < names->count; i++) addKeyword(&lines, names->items[i], keyword);
+
+    int result = 0;
+    if (lines.count > before) {
+        // Portage ignores files that start with a dot
+        snprintf(temporary, sizeof(temporary), "%s/.altpkg.XXXXXX", directory);
+        int fd = mkstemp(temporary);
+        FILE* out = fd >= 0 ? fdopen(fd, "w") : NULL;
+        for (size_t i = 0; out && i < lines.count; i++) fprintf(out, "%s\n", lines.items[i]);
+        int failed = !out || fflush(out) != 0 || fchmod(fd, exists ? st.st_mode & 07777 : 0644) != 0 ||
+                     (exists && fchown(fd, st.st_uid, st.st_gid) != 0);
+        if (out) failed |= fclose(out) != 0;
+        if (failed || rename(temporary, path) != 0) {
+            fprintf(stderr, "Error: Cannot write %s: %s\n", path, strerror(errno));
+            if (fd >= 0) unlink(temporary);
+            result = 1;
+        }
+    }
+    for (size_t i = 0; i < lines.count; i++) free((char*)lines.items[i]);
+    freeArgs(&lines);
+    free(text);
+    return result;
+}
+
+// testing apply: runs as root, also for altpkg-gui through pkexec
+static int testingApply(char** argv) {
+    Args names = {0};
+    for (; *argv; argv++) {
+        if (!isPackageName(*argv)) {
+            fprintf(stderr, "Error: '%s' is not a package like category/name.\n", *argv);
+            freeArgs(&names);
+            return 1;
+        }
+        addArg(&names, *argv);
+    }
+    char arch[64], keyword[66];
+    int result = capture(ARGS("portageq", "envvar", "ARCH"), arch, sizeof(arch));
+    arch[strcspn(arch, "\n")] = '\0';
+    if (names.count == 0 || result != 0 || !*arch || strspn(arch, "abcdefghijklmnopqrstuvwxyz0123456789-_") != strlen(arch)) {
+        fprintf(stderr, names.count == 0 ? "Error: Missing argument for 'testing apply'.\n"
+                                         : "Error: Cannot read ARCH from the Portage configuration.\n");
+        freeArgs(&names);
+        return 1;
+    }
+    snprintf(keyword, sizeof(keyword), "~%s", arch);
+    result = writeKeywords(&names, keyword);
+    freeArgs(&names);
+    return result;
+}
+
+// Cut "=category/name-1.2-r3:0::repository" into its name and version
+static char* cutAtom(char* atom) {
+    atom[strcspn(atom, ":")] = '\0';
+    char* dash = strrchr(atom, '-');
+    if (dash && dash[1] == 'r' && dash[2] && strspn(dash + 2, "0123456789") == strlen(dash + 2)) {
+        *dash = '\0';
+        char* version = strrchr(atom, '-');
+        *dash = '-';
+        dash = version;
+    }
+    if (!dash || !strchr("0123456789", dash[1]) || !dash[1]) return NULL;
+    *dash = '\0';
+    return dash + 1;
+}
+
+// Ask emerge which packages, also dependencies, need the testing branch. Returns 0 on
+// success; the list may be empty. Nothing else that emerge wants is done here.
+static int neededKeywords(PackageList* list, const Options* opts) {
+    Args args = ARGS("emerge", "--pretend", "--color=n", "--nospinner", "--autounmask=y", "--autounmask-write=n",
+                     "--oneshot");
+    addSourceFlags(&args, opts->source);
+    addAll(&args, &opts->names);
+    char* output;
+    int result = captureAll(args, 2, &output);
+    addArg(&list->buffers, output);
+    char* copy = strdup(output);
+    if (!copy) return 1;
+    addArg(&list->buffers, copy);
+
+    int keywords = 0, others = 0, known = 0;
+    for (char* line; (line = nextField(&copy, '\n'));) {
+        if (strncmp(line, "The following ", 14) == 0 && strstr(line, " changes are necessary")) {
+            keywords = strncmp(line + 14, "keyword ", 8) == 0;
+            others = !keywords;
+            known = 1;
+            if (others) fprintf(stderr, "%s\n", line);
+            continue;
+        }
+        if (others && *line) fprintf(stderr, "%s\n", line);
+        if (others && !*line) others = 0;
+        if (!keywords || *line != '=') continue;
+        char* atom = nextField(&line, ' ') + 1;
+        char* version = cutAtom(atom);
+        const char* keyword = line ? nextField(&line, ' ') : "";
+        if (!version || !isPackageName(atom) || keyword[0] != '~') {
+            fprintf(stderr, "Error: %s has no version for this kind of computer.\n", atom);
+            return 1;
+        }
+        size_t i = 0;
+        while (i < list->count && strcmp(list->items[i].name, atom) != 0) i++;
+        if (i < list->count) continue;  // another slot
+        Package* package = addPackage(list, atom);
+        package->available = version;
+        package->description = keyword;
+    }
+    if (strstr(output, "The following mask changes") || strstr(output, "The following USE changes") ||
+        strstr(output, "The following license changes")) {
+        fprintf(stderr, "Error: This also needs the changes above, which altpkg does not make. Nothing was changed.\n");
+        return 1;
+    }
+    if (result != 0 && !known) {
+        fprintf(stderr, "%s\nError: emerge cannot install this.\n", output);
+        return 1;
+    }
+    return 0;
+}
+
+static int gentooTesting(const Options* opts) {
+    PackageList list = {0};
+    int result = neededKeywords(&list, opts);
+    if (opts->json) {
+        printf("[");
+        for (size_t i = 0; result == 0 && i < list.count; i++) {
+            printf("%s\n  {\"name\": ", i > 0 ? "," : "");
+            printJsonString(list.items[i].name, strlen(list.items[i].name));
+            printJsonField("version", list.items[i].available);
+            printJsonField("keyword", list.items[i].description);
+            printf("}");
+        }
+        printf("%s]\n", result == 0 && list.count > 0 ? "\n" : "");
+    } else if (result == 0 && list.count == 0) {
+        printf("Nothing to add: no testing versions are needed.\n");
+    } else if (result == 0) {
+        char path[4096];
+        if (!keywordsPath(path, sizeof(path))) path[0] = '\0';
+        printf("These need the testing branch and would be added to %s:\n\n", path);
+        for (size_t i = 0; i < list.count; i++) {
+            printf("  %s %s  (now %s)\n", list.items[i].name, list.items[i].description, list.items[i].available);
+        }
+        printf("\nThis also accepts all later testing versions of them.\n");
+        if (!opts->pretend && (opts->yes || confirm("Add them?"))) {
+            Args args = ARGS("testing", "apply");
+            for (size_t i = 0; i < list.count; i++) addArg(&args, list.items[i].name);
+            result = geteuid() == 0 ? testingApply((char**)args.items + 2) : runSelfAsRoot(args);
+            if (geteuid() == 0) freeArgs(&args);
+            if (result == 0) printf("Added. Install with: altpkg install %s\n", opts->names.items[0]);
+        } else if (!opts->pretend) {
+            printf("Nothing was changed.\n");
+            result = 1;
+        }
+    }
+    freePackages(&list);
+    return result;
+}
+
 /* ---------- Gentoo news ---------- */
 
 static const char* const NEWS_DIRECTORY = "/var/lib/gentoo/news";
@@ -2030,16 +2317,6 @@ typedef struct {
 
 static int compareNews(const void* a, const void* b) {
     return strcmp(((const NewsItem*)b)->name, ((const NewsItem*)a)->name);  // newest first
-}
-
-// Read a text file, at most 1 MiB. The caller frees the result, NULL if it cannot be read.
-static char* readText(const char* path) {
-    const size_t size = 1 << 20;
-    FILE* file = fopen(path, "r");
-    char* text = file ? malloc(size + 1) : NULL;
-    if (text) text[fread(text, 1, size, file)] = '\0';
-    if (file) fclose(file);
-    return text;
 }
 
 // The text of a news item in the language of the user, or in English
@@ -2459,6 +2736,7 @@ static int runDebian(CommandId id, const Options* opts) {
         case CMD_DEPENDS: return runNames(ARGS("apt-cache", "rdepends", "--installed"), opts);
         case CMD_CLEAN:   return cleanWith(debianClean, opts);
         case CMD_CATEGORY:
+        case CMD_TESTING:
         case CMD_CONFIG:  break;
         case CMD_OWNER:
             for (size_t i = 0; i < opts->names.count; i++) {
@@ -2805,6 +3083,7 @@ static int runArch(CommandId id, const Options* opts) {
             if (requireTool("paccache", "pacman-contrib") != 0) return 1;
             return cleanWith(archClean, opts);
         case CMD_CONFIG:  return archConfig(opts);
+        case CMD_TESTING:
         case CMD_CATEGORY: break;
     }
     return 1;
@@ -2946,13 +3225,9 @@ static int settingsCommand(char** argv) {
         files[settingFile(&SETTINGS[i])] = 1;
     }
     if (!apply && geteuid() != 0) {
-        char self[4096];
-        ssize_t length = readlink("/proc/self/exe", self, sizeof(self) - 1);
-        if (length <= 0) return 1;
-        self[length] = '\0';
-        Args args = ARGS(self, "settings", "apply");
+        Args args = ARGS("settings", "apply");
         for (char** arg = argv + 1; *arg; arg++) addArg(&args, *arg);
-        return runRoot(args);
+        return runSelfAsRoot(args);
     }
     int result = 0;
     for (int file = 0; file < 2; file++) {
@@ -3005,7 +3280,7 @@ static void printHelp(void) {
         "  -u, --upgradable       Only packages with a newer version (list)\n"
         "  -a, --all              With -u: also newer versions that are held back (list)\n"
         "  -j, --json             Print JSON for other programs (search, info, list,\n"
-        "                         config, category, news, overlay list)\n"
+        "                         config, category, news, testing, overlay list)\n"
         "  --                     Pass everything after it to the package manager\n"
         "\n"
         "Gentoo only:\n"
@@ -3014,6 +3289,8 @@ static void printHelp(void) {
         "  -s, --source           Always build from source (install, upgrade)\n"
         "  -k, --kernels          Also delete old kernels, keep the newest two (clean)\n"
         "  -K, --no-kernels       Keep them, even if the settings say otherwise (clean)\n"
+        "  testing <package>...   Accept versions of the testing branch for these packages and\n"
+        "                         what they need, in package.accept_keywords; asks first\n"
         "  news                   List the news of Gentoo\n"
         "  news read [all|item]...\n"
         "                         Show the unread (or other) news and mark them as read\n"
@@ -3060,10 +3337,12 @@ static const Command COMMANDS[] = {
     {"clean", CMD_CLEAN, 0, 0, 0, "kKpy", "py"},
     {"config", CMD_CONFIG, 0, 0, 0, "pj", "pj"},
     {"category", CMD_CATEGORY, 0, 1, 0, "j", "j"},
+    {"testing", CMD_TESTING, 1, ANY, 0, "bBspyj", "pyj"},
 };
 
 static int runGentoo(CommandId id, const Options* opts) {
     if (id == CMD_CONFIG) return gentooConfig(opts);
+    if (id == CMD_TESTING) return gentooTesting(opts);
     if (opts->json || id == CMD_CATEGORY) return gentooJson(id, opts);
     switch (id) {
         case CMD_INSTALL: return gentooInstall(opts);
@@ -3079,6 +3358,7 @@ static int runGentoo(CommandId id, const Options* opts) {
         case CMD_DEPENDS: return runEquery("depends", &opts->names);
         case CMD_CLEAN:   return gentooCleanCommand(opts);
         case CMD_CONFIG:
+        case CMD_TESTING:
         case CMD_CATEGORY: break;
     }
     return 1;
@@ -3112,6 +3392,9 @@ static int runCommand(const Command* command, Distro distro, char** argv) {
     }
     if (result == 0 && command->id == CMD_CATEGORY && distro == DISTRO_ARCH) {
         fprintf(stderr, "Error: '%s' is not supported on Arch: pacman knows no categories.\n", command->name);
+        result = 1;
+    } else if (result == 0 && command->id == CMD_TESTING && distro != DISTRO_GENTOO) {
+        fprintf(stderr, "Error: '%s' is only supported on Gentoo.\n", command->name);
         result = 1;
     } else if (result == 0 && command->id == CMD_CATEGORY && opts.names.count == 0) {
         result = printCategories(opts.json);
@@ -3159,6 +3442,9 @@ int main(int argc, char* argv[]) {
         return 0;
     }
 
+    if (strcmp(cmd, "testing") == 0 && argc > 2 && strcmp(argv[2], "apply") == 0 && distro == DISTRO_GENTOO) {
+        return testingApply(argv + 3);
+    }
     int news = strcmp(cmd, "news") == 0;
     if (news || strcmp(cmd, "overlay") == 0) {
         if (distro == DISTRO_GENTOO) return news ? newsCommand(argv + 2) : gentooOverlay(argv + 2);

@@ -4,6 +4,10 @@
 
 One set of package manager commands for Gentoo, Debian/Ubuntu and Arch Linux.
 
+> **Development focuses on Gentoo for now.** Support for Debian/Ubuntu and Arch is on
+> hold: it stays and keeps working as it is, but gets few tests on real systems and no
+> new features until Gentoo is finished.
+
 altpkg is a small C program that runs the package manager you already have.
 Installing, removing, searching and package queries work the same everywhere.
 Gentoo also gets binary package options and overlay management.
@@ -116,7 +120,7 @@ name the categories. They are groups of Gentoo categories or Debian sections.
 | `-e`, `--exact` | `search` | Only the exact name |
 | `-u`, `--upgradable` | `list` | Only packages with a newer version, as of the last `update` |
 | `-a`, `--all` | `list -u` | Also newer versions that are held back, on Gentoo with the packages that need the old one |
-| `-j`, `--json` | `search`, `info`, `list`, `config`, `category`, `news` | Print JSON, see [Scripting](#scripting) |
+| `-j`, `--json` | `search`, `info`, `list`, `config`, `category`, `news`, `testing` | Print JSON, see [Scripting](#scripting) |
 
 Good to know:
 
@@ -206,6 +210,22 @@ packages are a separate step: `altpkg purge`.
 altpkg overlay add my-overlay git https://example.org/my-overlay.git
 ```
 
+### Testing branch
+
+`testing <package>...` accepts versions of the testing branch (like `~amd64`) for
+packages that have no stable version, and for everything they need. It shows the list,
+asks, and adds it to `/etc/portage/package.accept_keywords/packages`, grouped by
+category and without versions:
+
+```
+## games-action
+games-action/abuse ~amd64
+```
+
+So later testing versions are accepted too. The rest of the file stays as it is. With
+`-p` it only shows the list, and `-y` does not ask. If a package also needs other USE
+flags, a license or something masked, it says so and changes nothing.
+
 ### News
 
 | Command | Effect |
@@ -239,6 +259,8 @@ every distribution: an array of packages, also for `info`.
   match. On Arch `aur` is also used for installed packages from any other place.
 - Everything except `name` and `installed` is `null` if unknown. Debian never
   has a `repository`, and on Arch `search` has a `homepage` only with `-i`.
+- `testing` is only there on Gentoo, if nothing is `available`: the best version of the
+  testing branch, see `altpkg testing`.
 - `category` is missing if unknown, and always on Arch.
 - Without matches you get `[]` and a non-zero exit code. Errors go to stderr.
 - With `list --upgradable`, `available` is the newer version. On Gentoo the list has
@@ -276,6 +298,9 @@ language of the system if there is a translation:
   {"id": "2026-10-15-plasma68-retires-x11", "repository": "gentoo", "unread": true, "title": "KDE Plasma 6.8 retires X11 session", "author": "…", "date": "2026-10-15", "text": "…"}
 ]
 ```
+
+`altpkg testing --json <package>` prints what would be added, as `name`, `version` and
+`keyword`. Without anything to add you get `[]`.
 
 `altpkg category --json` prints the names of the categories.
 

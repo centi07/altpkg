@@ -44,6 +44,9 @@ case "$name $*" in
         printf '%s\n' "$HOLD" >&2; exit 0 ;;
     "portageq repositories_configuration /") [ -z "$NO_REPOS" ] || exit 1
         printf '[DEFAULT]\nmain-repo = gentoo\n\n[gentoo]\nauto-sync = yes\nlocation = /repos/gentoo\n\n[x]\nlocation = /repos/x\n'; exit 0 ;;
+    "portageq envvar ARCH") echo "${ARCH_VAR-amd64}"; exit 0 ;;
+    "emerge --pretend --color=n --nospinner --autounmask=y --autounmask-write=n --oneshot "*)
+        printf '%s\n' "$NEEDS"; [ -z "$EMERGE_FAILS" ]; exit $? ;;
     "portageq envvar CONFIG_PROTECT") printf '%s\n' "${PROTECT-/etc /usr/share/nope}"; exit 0 ;;
     "find "*._cfg*) exec "$(PATH=/usr/bin:/bin command -v find)" "$@" ;;
     "pacdiff --output") printf '/etc/b.conf.pacnew\n/etc/a.pacsave\n'; exit 0 ;;
@@ -64,12 +67,12 @@ for arg in "$@"; do line="$line [$arg]"; done
 if [ -n "$JSON" ] && [ "$name" != "$FAIL" ]; then
     case "$name $*" in
         "eix "*" --category --regex "*)
-            printf 'games-fps/quake\t1 \t2\tgentoo\t\tA shooter\ngames-rpg/x\t\t2\tgentoo\t\tA game\n'
-            printf 'dev-qt/qtbase\t\t6\tgentoo\t\tThe Qt\nodd/x\t\t1\tmine\t\tOdd\n' ;;
+            printf 'games-fps/quake\t1 \t2\tgentoo\t2\tgentoo\t\tA shooter\ngames-rpg/x\t\t\t\t2\tguru\t\tA game\n'
+            printf 'dev-qt/qtbase\t\t6\tgentoo\t6\tgentoo\t\tThe Qt\nodd/x\t\t1\tmine\t1\tmine\t\tOdd\n' ;;
         "find "*) echo "$ALTPKG_ROOT/var/cache/edb/binhost/e.org/x/Packages" ;;
         eix\ *)
-            printf 'a/b\t1 2 \t2\tgentoo\thttps://a https://b\tSay "hi" \\ \303\263 \377\n'
-            printf 'a/c\t\t\t\t\t\n' ;;
+            printf 'a/b\t1 2 \t2\tgentoo\t3\tx\thttps://a https://b\tSay "hi" \\ \303\263 \377\n'
+            printf 'a/c\t\t\t\t\t\t\t\n' ;;
         "dpkg-query "*)
             printf 'installed\tab\t1.0\thttps://ab\tnon-free/games\tShort ab\n'
             printf 'installed\tab\t1.0\thttps://ab\tnon-free/games\tShort ab\n'
@@ -257,7 +260,7 @@ FAIL=eix EIX_DB=/nonexistent expect 1 "eix [a]" search a
 says "altpkg update"
 
 # JSON
-format='<category>/<name>\t<installedversions:ALTPKG_INSTALLED>\t<bestversion:ALTPKG_VERSION>\t<bestversion:ALTPKG_REPOSITORY>\t<homepage>\t<description>\n'
+format='<category>/<name>\t<installedversions:ALTPKG_INSTALLED>\t<bestversion:ALTPKG_VERSION>\t<bestversion:ALTPKG_REPOSITORY>\t<bestversion*:ALTPKG_VERSION>\t<bestversion*:ALTPKG_REPOSITORY>\t<homepage>\t<description>\n'
 eix="eix [--nocolor] [--pure-packages] [--format] [$format]"
 export JSON=1
 expect 0 "$eix [-I] [-e] [a]" search -ie --json a
@@ -524,7 +527,8 @@ count=$((count + 1))
     || { failed=$((failed + 1)); echo "FAIL: names of categories"; cat "$work/out"; }
 JSON=1 expect 0 "$eix [--category] [--regex] [^(games-.*)\$]" category --json games
 says '"name": "games-fps/quake", "installed": ["1"]'
-says '"description": "A game", "category": "games"}'
+says '"available": null, "available_from": null, "repository": "guru", "homepage": null, "description": "A game", "testing": "2", "category": "games"}'
+says '"description": "A shooter", "category": "games"}'
 says_not "qtbase"
 JSON=1 expect 1 "$eix [--category] [--regex] [^(media-gfx)\$]" category graphics
 says "No matches found"
@@ -535,6 +539,82 @@ grep -qF '[--not] [--category] [--regex] [^(games-.*|.*-libs|' "$log" && [ "$(ca
 expect 1 "" category nope
 says "Unknown category"
 expect 1 "" category games libraries
+
+# testing branch
+keywords=$work/root/etc/portage/package.accept_keywords
+same() {  # <wanted content>
+    count=$((count + 1))
+    printf '%s\n' "$1" | cmp - "$keywords/packages" && return
+    failed=$((failed + 1))
+    cat "$keywords/packages"
+}
+expect 0 "" testing apply games-fps/x
+same "## games-fps${nl}games-fps/x ~amd64"
+expect 0 "" testing apply games-rpg/y games-fps/x2 games-fps/x
+same "## games-fps${nl}games-fps/x ~amd64${nl}games-fps/x2 ~amd64$nl${nl}## games-rpg${nl}games-rpg/y ~amd64"
+mine="# mine$nl${nl}## my games$nl*/*::x ~amd64${nl}a/one   ~amd64 # why${nl}a/two${nl}a/three **$nl${nl}## dev-x  ${nl}dev-x/a ~amd64${nl}## next"
+printf '%s' "$mine" > "$keywords/packages"  # without a newline at the end
+chmod 640 "$keywords/packages"
+expect 0 "" testing apply a/one a/two a/three dev-x/b
+same "$(printf '%s' "$mine" | sed 's|^dev-x/a.*|&\
+dev-x/b ~amd64|')$nl$nl## a${nl}a/three ~amd64"
+count=$((count + 1))
+[ "$(stat -c %a "$keywords/packages")$(ls -A "$keywords")" = 640packages ] || { failed=$((failed + 1)); echo "FAIL: mode or files"; }
+ARCH_VAR=arm64 expect 0 "" testing apply dev-x/a
+says_not "Error"
+count=$((count + 1))
+grep -qx "dev-x/a ~arm64" "$keywords/packages" || { failed=$((failed + 1)); echo "FAIL: keyword of another ARCH"; }
+cp "$keywords/packages" "$work/before"
+for bad in x a/b/c /b a/ -a/b a/-b ../b "a/b c" "a/b
+c/d" 'a/*' '=a/b'; do expect 1 "" testing apply good/one "$bad"; done
+expect 1 "" testing apply
+ARCH_VAR= expect 1 "" testing apply a/b
+count=$((count + 1))
+cmp "$work/before" "$keywords/packages" || failed=$((failed + 1))
+# package.accept_keywords may also be a file
+rm -r "$keywords"
+echo "a/b ~amd64" > "$keywords"
+expect 0 "" testing apply c/d
+count=$((count + 1))
+printf 'a/b ~amd64\n\n## c\nc/d ~amd64\n' | cmp - "$keywords" || failed=$((failed + 1))
+rm "$keywords"
+pretend="emerge [--pretend] [--color=n] [--nospinner] [--autounmask=y] [--autounmask-write=n] [--oneshot]"
+needs="[ebuild  N    ~] a/b-1.2-r3
+${nl}The following keyword changes are necessary to proceed:
+ (see \"package.accept_keywords\" in the portage(5) man page for more details)
+# required by a/b (argument)
+=a/b-1.2-r3 ~amd64
+# required by a/b
+=dev-c/lib-2d-1.0_p1:0::guru ~amd64
+=a/b-2 ~amd64"
+export EMERGE_FAILS=1  # as emerge does
+NEEDS=$needs expect 0 "" testing -j b
+prints '  {"name": "a/b", "version": "1.2-r3", "keyword": "~amd64"},
+  {"name": "dev-c/lib-2d", "version": "1.0_p1", "keyword": "~amd64"}'
+NEEDS=$needs expect 0 "" testing -p b
+says "dev-c/lib-2d ~amd64  (now 1.0_p1)"
+NEEDS=$needs expect 1 "" testing b < /dev/null
+says "Nothing was changed."
+count=$((count + 1))
+[ -e "$keywords" ] && { failed=$((failed + 1)); echo "FAIL: changed without asking"; }
+NEEDS=$needs expect 0 "" testing -y b
+same "## a${nl}a/b ~amd64$nl$nl## dev-c${nl}dev-c/lib-2d ~amd64"
+for what in USE mask license; do
+    NEEDS="$needs$nl${nl}The following $what changes are necessary to proceed:$nl>=x/y-1 abi_x86_32" expect 1 "" testing -j b
+    says ">=x/y-1 abi_x86_32"
+    says "Nothing was changed"
+done
+NEEDS="${needs%amd64}amd64$nl=x/live-9999 **" expect 1 "" testing -y b
+says "no version for this kind of computer"
+NEEDS='emerge: there are no ebuilds to satisfy "b".' expect 1 "" testing -j b
+says "no ebuilds to satisfy"
+unset EMERGE_FAILS
+NEEDS="[ebuild  N     ] a/b-1" expect 0 "" testing b
+says "Nothing to add"
+NEEDS="[ebuild  N     ] a/b-1" expect 0 "" testing -j b
+prints_nothing
+expect 1 "" testing
+rm -r "$work/root/etc/portage"
 
 # settings
 conf=$work/root/etc/altpkg/altpkg.conf gui=$work/root/etc/altpkg/gui/gui.conf
@@ -781,6 +861,8 @@ expect 0 "apt-cache [dumpavail]$nl$query" category games
 says "ab [installed] - The ab"
 says "zz - "
 expect 1 "apt-cache [dumpavail]$nl$query" category -j office
+expect 1 "" testing a
+says "only supported on Gentoo"
 expect 0 "apt-cache [search] [many]${nl}apt-cache [dumpavail]$nl$show [local]$nl$query" search -j many
 says '"name": "zz", "installed": [], "installed_from": null, "available": "9", "available_from": null'
 says '"name": "p199", "installed": [], "installed_from": null, "available": "199", "available_from": null'

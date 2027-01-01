@@ -35,4 +35,19 @@
     <annotate key="org.freedesktop.policykit.exec.path">@BINDIR@/altpkg</annotate>
     <annotate key="org.freedesktop.policykit.exec.argv1">news</annotate>
   </action>
+  <!-- Only for "pkexec altpkg testing ...", which writes package.accept_keywords -->
+  <action id="io.github.centi07.altpkg.testing">
+    <description>Accept testing versions of packages</description>
+    <description xml:lang="pl">Zezwalanie na testowe wersje pakietów</description>
+    <message>Authentication is required to accept testing versions of packages</message>
+    <message xml:lang="pl">Zezwolenie na testowe wersje pakietów wymaga uwierzytelnienia</message>
+    <icon_name>preferences-system</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">@BINDIR@/altpkg</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">testing</annotate>
+  </action>
 </policyconfig>
