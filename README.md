@@ -108,6 +108,7 @@ altpkg update   # also builds the eix database
 | `-i`, `--installed` | `search` | Only installed packages |
 | `-d`, `--description` | `search` | Search descriptions too (Debian and Arch always do) |
 | `-e`, `--exact` | `search` | Only the exact name |
+| `-u`, `--upgradable` | `list` | Only packages with a newer version, as of the last `update` |
 | `-j`, `--json` | `search`, `info`, `list` | Print JSON, see [Scripting](#scripting) |
 
 Good to know:
@@ -196,7 +197,9 @@ every distribution: an array of packages, also for `info`.
 - Everything except `name` and `installed` is `null` if unknown. Debian never
   has a `repository`, and on Arch `search` has a `homepage` only with `-i`.
 - Without matches you get `[]` and a non-zero exit code. Errors go to stderr.
-- Gentoo needs `app-portage/eix` for this.
+- With `list --upgradable`, `available` is the newer version. `upgrade` may still
+  skip it, for example if another package needs the old one.
+- Gentoo needs `app-portage/eix` for this, and for `--upgradable`.
 
 The distribution is read from `/etc/os-release`. Set `ALTPKG_DISTRO` to
 `gentoo`, `debian` or `arch` to override it.

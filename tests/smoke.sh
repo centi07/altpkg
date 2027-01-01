@@ -38,14 +38,28 @@ json() {
 present() { [ -x /usr/bin/jq ] || { failed=$((failed + 1)); echo "FAIL: jq is missing"; }; }
 absent() { [ -x /usr/bin/jq ] && { failed=$((failed + 1)); echo "FAIL: jq is still there"; }; }
 
+# upgradable <number>: the JSON list has that many packages
+upgradable() {
+    got=$("$altpkg" list --upgradable --json 2> /dev/null | grep -c '"name"')
+    if [ "$got" = "$1" ]; then
+        echo "ok: list --upgradable --json ($got)"
+    else
+        failed=$((failed + 1))
+        echo "FAIL: list --upgradable --json: $got packages, expected $1"
+    fi
+}
+
 if command -v pacman > /dev/null; then
     lib=oniguruma nopkg=1
     check 0 "partial upgrades" update
+    upgradable "$(pacman -Qu | grep -vcF '[ignored]')"
     check 0 "" upgrade -y
+    upgradable 0
     check 0 "" install -y pacman-contrib
 else
     lib=libjq1 nopkg=100
     check 0 "" update
+    upgradable "$(apt list --upgradable 2> /dev/null | grep -c /)"
     check 0 "" upgrade -y
 fi
 check 0 "" upgrade -p

@@ -63,6 +63,8 @@ if [ -n "$JSON" ] && [ "$name" != "$FAIL" ]; then
         "pacman -Q --"*|"pacman -Q") printf 'ab 1-1\nlocal 3-1\n' ;;
         "pacman -Sl") printf 'core ab 2-1 [installed: 1-1]\nextra ab 1-9\nextra zz 9-1\n' ;;
         "pacman -Ss "*|"yay -Ss "*) printf 'core/ab 2-1 (grp) [installed: 1-1]\n    The ab\nextra/zz 9-1\n    The zz\n' ;;
+        "pacman -Qu"*|"yay -Qu"*) [ -n "$NOTHING" ] && exit 1
+            printf 'ab 1-1 -> 2-1\nlocal 3-1 -> 4-1\nheld 1-1 -> 2-1 [ignored]\n' ;;
         "pacman -Qs "*) printf 'local/ab 1-1 (grp)\n    The ab\n' ;;
         "pacman -Qi "*)
             printf 'Name            : ab\nVersion         : 1-1\nDescription     : The ab\n'
@@ -208,6 +210,8 @@ prints '  {"name": "a/b", "installed": ["1", "2"], "available": "2", "repository
 expect 0 "$eix [-I]" list -j
 expect 0 "$eix [-e] [a]" info -j a
 FAIL=eix expect 1 "$eix [a]" search -j a
+upgradable=$(printf '%s' "$format" | sed 's/<bestversion:ALTPKG_VERSION>/<bestslotupgradeversions:ALTPKG_UPGRADE>/')
+expect 0 "eix [--nocolor] [--pure-packages] [--format] [$upgradable] [-u]" list -ju
 says "[]"
 expect 1 "" files -j a
 without eix
@@ -215,6 +219,12 @@ expect 1 "" list -j
 says "app-portage/eix"
 restore
 unset JSON
+expect 0 "eix [-c] [-u]" list -u
+expect 1 "" search -u a
+without eix
+expect 1 "" list -u
+says "app-portage/eix"
+restore
 
 # overlays
 expect 0 "eselect [repository] [list] [-i]" overlay
@@ -317,6 +327,7 @@ says "No matches found"
 NOTHING=1 expect 1 "" search -i a
 expect 0 "apt [show] [a]" info a
 expect 0 "apt [list] [--installed]" list
+expect 0 "apt [list] [--upgradable]" list -u
 expect 0 "dpkg [-L] [a]" files a
 expect 0 "dpkg [-S] [/bin/ls]" owner /bin/ls
 MERGED=1 expect 0 "dpkg [-S] [/usr/bin/ls]" owner /bin/ls
@@ -344,6 +355,8 @@ expect 0 "apt-cache [search] [--names-only] [^a\+\$]$nl$show [zz] [ab]$nl$query"
 expect 0 "$query$nl$show [ab] [local]" list -j
 prints "  {\"name\": \"ab\", \"installed\": [\"1.0\"], \"available\": \"1.1\", \"repository\": null, $ab \"Short ab\"},
   {\"name\": \"local\", \"installed\": [\"3\"], \"available\": null, \"repository\": null, \"homepage\": null, \"description\": \"Not in apt\"}"
+expect 0 "$query$nl$show [ab] [local]" list -j --upgradable
+prints "  {\"name\": \"ab\", \"installed\": [\"1.0\"], \"available\": \"1.1\", \"repository\": null, $ab \"Short ab\"}"
 expect 0 "$query [*a*]$nl$show [ab] [local]" search -ij a
 expect 0 "$show [ab]$nl$query" info -j ab
 expect 0 "apt-cache [search] [many]${nl}apt-cache [dumpavail]$nl$show [local]$nl$query" search -j many
@@ -378,6 +391,7 @@ expect 0 "pacman [-Qs] [a]" search -i a
 expect 0 "pacman [-Si] [a]" info a
 expect 0 "pacman [-Qi] [aur]" info aur
 expect 0 "pacman [-Q]" list
+expect 0 "pacman [-Qu]" list -u
 expect 0 "pacman [-Ql] [a]" files a
 expect 0 "pacman [-Qo] [/bin/ls]" owner /bin/ls
 expect 0 "pactree [--reverse] [--depth] [1] [a]" depends a
@@ -404,6 +418,11 @@ says '"repository": "core", "homepage": "https://ab"'
 expect 0 "pacman [-Qi] [--color] [never]${nl}pacman [-Sl]" list -j
 prints '  {"name": "ab", "installed": ["1-1"], "available": "2-1", "repository": "core", "homepage": "https://ab", "description": "The ab"},
   {"name": "local", "installed": ["3-1"], "available": null, "repository": null, "homepage": null, "description": null}'
+expect 0 "pacman [-Qu] [--color] [never]${nl}pacman [-Qi] [--color] [never] [ab] [local]${nl}pacman [-Sl]" list -ju
+prints '  {"name": "ab", "installed": ["1-1"], "available": "2-1", "repository": "core", "homepage": "https://ab", "description": "The ab"},
+  {"name": "local", "installed": ["3-1"], "available": "4-1", "repository": null, "homepage": null, "description": null}'
+NOTHING=1 expect 1 "pacman [-Qu] [--color] [never]" list -ju
+says "[]"
 expect 0 "pacman [-Si] [--color] [never] [zz]${nl}pacman [-Q]" info -j zz
 prints '  {"name": "zz", "installed": [], "available": "9-1", "repository": "extra", "homepage": "https://zz", "description": "The long zz"}'
 expect 0 "pacman [-Qi] [--color] [never] [aur]${nl}pacman [-Sl]" info -j aur

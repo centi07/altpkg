@@ -55,6 +55,7 @@ typedef struct {
     int force;
     int kernels;
     int json;
+    int upgradable;
     Args names;  // positional arguments
     Args extra;  // everything after "--", passed on untouched
 } Options;
@@ -70,6 +71,7 @@ static const OptionName OPTION_NAMES[] = {
     {'i', "installed"}, {'d', "description"}, {'e', "exact"},
     {'a', "all"},       {'f', "force"},
     {'k', "kernels"},     {'j', "json"},
+    {'u', "upgradable"},
 };
 
 /* ---------- argument vectors ---------- */
@@ -331,6 +333,7 @@ static void applyOption(Options* opts, char letter) {
         case 'f': opts->force = 1; break;
         case 'k': opts->kernels = 1; break;
         case 'j': opts->json = 1; break;
+        case 'u': opts->upgradable = 1; break;
     }
 }
 
@@ -826,6 +829,13 @@ static void addEixFilters(Args* args, const Options* opts) {
     }
 }
 
+// Packages that 'upgrade' would update. By default eix also counts versions in a
+// higher slot, which emerge does not install on its own.
+static void addEixUpgradable(Args* args) {
+    setenv("UPGRADE_TO_HIGHEST_SLOT", "false", 1);
+    addArg(args, "-u");
+}
+
 // search, info and list as JSON
 static int gentooJson(CommandId id, const Options* opts) {
     if (requireTool("eix", "app-portage/eix") != 0) return 1;
@@ -836,11 +846,20 @@ static int gentooJson(CommandId id, const Options* opts) {
     setenv("ALTPKG_REPOSITORY", "<overlayplainname*>", 1);
     setenv("EIX_LIMIT", "0", 1);
     setenv("EIX_LIMIT_COMPACT", "0", 1);
+    setenv("ALTPKG_UPGRADE", "{last}<version>{}", 1);
     Args args = ARGS("eix", "--nocolor", "--pure-packages", "--format",
-                     "<category>/<name>\\t<installedversions:ALTPKG_INSTALLED>\\t"
-                     "<bestversion:ALTPKG_VERSION>\\t<bestversion:ALTPKG_REPOSITORY>\\t"
-                     "<homepage>\\t<description>\\n");
-    if (id == CMD_LIST) addArg(&args, "-I");
+                     opts->upgradable
+                         ? "<category>/<name>\\t<installedversions:ALTPKG_INSTALLED>\\t"
+                           "<bestslotupgradeversions:ALTPKG_UPGRADE>\\t"
+                           "<bestversion:ALTPKG_REPOSITORY>\\t<homepage>\\t<description>\\n"
+                         : "<category>/<name>\\t<installedversions:ALTPKG_INSTALLED>\\t"
+                           "<bestversion:ALTPKG_VERSION>\\t<bestversion:ALTPKG_REPOSITORY>\\t"
+                           "<homepage>\\t<description>\\n");
+    if (opts->upgradable) {
+        addEixUpgradable(&args);
+    } else if (id == CMD_LIST) {
+        addArg(&args, "-I");
+    }
     if (id == CMD_INFO) addArg(&args, "-e");
     addEixFilters(&args, opts);
     addAll(&args, &opts->names);
@@ -885,7 +904,13 @@ static int gentooInfo(const Options* opts) {
     return runEquery("meta", &opts->names);
 }
 
-static int gentooList(void) {
+static int gentooList(const Options* opts) {
+    if (opts->upgradable) {
+        if (requireTool("eix", "app-portage/eix") != 0) return 1;
+        Args args = ARGS("eix", "-c");
+        addEixUpgradable(&args);
+        return runEix(args);
+    }
     if (commandExists("eix")) return runEix(ARGS("eix", "-I", "-c"));
     Args all = ARGS("*");
     int result = runEquery("list", &all);
@@ -1178,6 +1203,16 @@ static int debianJson(CommandId id, const Options* opts) {
             const Package* found = findPackage(&other, list.items[i].name);
             if (found) list.items[i].available = found->available;
         }
+        if (opts->upgradable) {
+            size_t kept = 0;
+            for (size_t i = 0; i < list.count; i++) {
+                const Package* package = &list.items[i];
+                if (package->available && strcmp(package->available, package->installed) != 0) {
+                    list.items[kept++] = *package;
+                }
+            }
+            list.count = kept;
+        }
     } else {
         if (id == CMD_SEARCH) {
             Args args = ARGS("apt-cache", "search");
@@ -1244,7 +1279,8 @@ static int runDebian(CommandId id, const Options* opts) {
         case CMD_UPGRADE: return report("Upgrade", runApt(ARGS("apt", "upgrade"), opts));
         case CMD_SEARCH:  return debianSearch(opts);
         case CMD_INFO:    return runNames(ARGS("apt", "show"), opts);
-        case CMD_LIST:    return run(ARGS("apt", "list", "--installed"));
+        case CMD_LIST:
+            return run(ARGS("apt", "list", opts->upgradable ? "--upgradable" : "--installed"));
         case CMD_FILES:   return runNames(ARGS("dpkg", "-L"), opts);
         case CMD_DEPENDS: return runNames(ARGS("apt-cache", "rdepends", "--installed"), opts);
         case CMD_CLEAN:   return cleanWith(debianClean, opts);
@@ -1399,9 +1435,23 @@ static void parseArchSearch(PackageList* list, char* text, const char* exact) {
     }
 }
 
+// Lines of "name old -> new", with "[ignored]" if an upgrade would skip it
+static int archUpgradable(PackageList* list, const char* tool) {
+    int result;
+    char* text = captureFor(list, ARGS(tool, "-Qu", "--color", "never"), &result);
+    for (char* line; (line = nextField(&text, '\n'));) {
+        if (strstr(line, "[ignored]")) continue;
+        char* version = strstr(line, " -> ");
+        if (!version) continue;
+        version += 4;
+        addPackage(list, nextField(&line, ' '))->available = nextField(&version, ' ');
+    }
+    return result;
+}
+
 // search, info and list as JSON
 static int archJson(CommandId id, const Options* opts) {
-    PackageList list = {0}, other = {0};
+    PackageList list = {0}, other = {0}, updates = {0};
     const char* text = opts->names.count > 0 ? opts->names.items[0] : NULL;
     const char* tool = useYay() ? "yay" : "pacman";
     int result, local = id == CMD_LIST || opts->installed;
@@ -1410,7 +1460,17 @@ static int archJson(CommandId id, const Options* opts) {
     unsetenv("LANGUAGE");
     setenv("LC_ALL", "C.UTF-8", 1);
 
-    if (id == CMD_SEARCH) {
+    if (opts->upgradable) {
+        result = archUpgradable(&updates, tool);
+        if (updates.count == 0) {
+            freePackages(&updates);
+            return printJson(&list, result);
+        }
+        Args args = ARGS("pacman", "-Qi", "--color", "never");
+        for (size_t i = 0; i < updates.count; i++) addArg(&args, updates.items[i].name);
+        parseBlocks(&list, captureFor(&list, args, &result), 1);
+        sortPackages(&updates);
+    } else if (id == CMD_SEARCH) {
         // yay knows no regular expressions; inexact matches are dropped later
         int regex = opts->exact && (local || strcmp(tool, "pacman") == 0);
         char* pattern = regex ? wrapPattern("^", text, "$", 1) : wrapPattern("", text, "", 0);
@@ -1452,6 +1512,8 @@ static int archJson(CommandId id, const Options* opts) {
             const Package* found = findPackage(&first, list.items[i].name);
             list.items[i].available = found->available;
             list.items[i].repository = found->repository;
+            const Package* update = findPackage(&updates, list.items[i].name);
+            if (update) list.items[i].available = update->available;
         }
         freePackages(&first);
     } else {
@@ -1469,6 +1531,7 @@ static int archJson(CommandId id, const Options* opts) {
     }
     result = printJson(&list, result);
     freePackages(&other);
+    freePackages(&updates);
     return result;
 }
 
@@ -1503,7 +1566,9 @@ static int runArch(CommandId id, const Options* opts) {
             return report("Upgrade", runPacman(opts->pretend ? "-Su" : "-Syu", opts, &opts->names));
         case CMD_SEARCH:  return archSearch(opts);
         case CMD_INFO:    return archInfo(opts->names.items[0]);
-        case CMD_LIST:    return run(ARGS("pacman", "-Q"));
+        case CMD_LIST:
+            if (opts->upgradable) return run(ARGS(useYay() ? "yay" : "pacman", "-Qu"));
+            return run(ARGS("pacman", "-Q"));
         case CMD_FILES:   return runNames(ARGS("pacman", "-Ql"), opts);
         case CMD_OWNER:   return runNames(ARGS("pacman", "-Qo"), opts);
         case CMD_DEPENDS: return archDepends(&opts->names);
@@ -1547,6 +1612,7 @@ static void printHelp(void) {
         "  -i, --installed        Only installed packages (search)\n"
         "  -d, --description      Search descriptions too, always on for Debian and Arch (search)\n"
         "  -e, --exact            Match the exact name (search)\n"
+        "  -u, --upgradable       Only packages with a newer version (list)\n"
         "  -j, --json             Print JSON for other programs (search, info, list)\n"
         "  --                     Pass everything after it to the package manager\n"
         "\n"
@@ -1590,7 +1656,7 @@ static const Command COMMANDS[] = {
     {"upgrade", CMD_UPGRADE, 0, 0, 1, "bBspy", "py"},
     {"search", CMD_SEARCH, 1, 1, 0, "idej", "idej"},
     {"info", CMD_INFO, 1, 1, 0, "j", "j"},
-    {"list", CMD_LIST, 0, 0, 0, "j", "j"},
+    {"list", CMD_LIST, 0, 0, 0, "ju", "ju"},
     {"files", CMD_FILES, 1, ANY, 0, "", ""},
     {"owner", CMD_OWNER, 1, ANY, 0, "", ""},
     {"depends", CMD_DEPENDS, 1, ANY, 0, "", ""},
@@ -1607,7 +1673,7 @@ static int runGentoo(CommandId id, const Options* opts) {
         case CMD_UPGRADE: return gentooUpgrade(opts);
         case CMD_SEARCH:  return gentooSearch(opts);
         case CMD_INFO:    return gentooInfo(opts);
-        case CMD_LIST:    return gentooList();
+        case CMD_LIST:    return gentooList(opts);
         case CMD_FILES:   return runEquery("files", &opts->names);
         case CMD_OWNER:   return runEquery("belongs", &opts->names);
         case CMD_DEPENDS: return runEquery("depends", &opts->names);
