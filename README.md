@@ -108,6 +108,7 @@ altpkg update   # also builds the eix database
 | `-i`, `--installed` | `search` | Only installed packages |
 | `-d`, `--description` | `search` | Search descriptions too (Debian and Arch always do) |
 | `-e`, `--exact` | `search` | Only the exact name |
+| `-j`, `--json` | `search`, `info`, `list` | Print JSON, see [Scripting](#scripting) |
 
 Good to know:
 
@@ -179,6 +180,23 @@ altpkg overlay add my-overlay git https://example.org/my-overlay.git
 
 altpkg returns the exit code of the package manager, and prints its own errors
 to stderr.
+
+`search`, `info` and `list` print JSON with `--json`. The format is the same on
+every distribution: an array of packages, also for `info`.
+
+```json
+[
+  {"name": "app-misc/jq", "installed": ["1.8.1"], "available": "1.8.2", "repository": "gentoo", "homepage": "https://jqlang.github.io/jq/", "description": "A lightweight and flexible command-line JSON processor"}
+]
+```
+
+- `installed` is empty if the package is not installed. Gentoo can have several
+  versions at once.
+- `available` is the best version you can install now.
+- Everything except `name` and `installed` is `null` if unknown. Debian never
+  has a `repository`.
+- Without matches you get `[]` and a non-zero exit code. Errors go to stderr.
+- Gentoo needs `app-portage/eix` for this.
 
 The distribution is read from `/etc/os-release`. Set `ALTPKG_DISTRO` to
 `gentoo`, `debian` or `arch` to override it.

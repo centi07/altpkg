@@ -35,6 +35,34 @@ line=$name
 for arg in "$@"; do line="$line [$arg]"; done
 # altpkg probes some queries with stderr on /dev/null; log only the visible run
 [ /dev/stderr -ef /dev/null ] || echo "$ROOT$line" >> "$log"
+if [ -n "$JSON" ] && [ "$name" != "$FAIL" ]; then
+    case "$name $*" in
+        eix\ *)
+            printf 'a/b\t1 2 \t2\tgentoo\thttps://a https://b\tSay "hi" \\ \303\263 \377\n'
+            printf 'a/c\t\t\t\t\t\n' ;;
+        "dpkg-query "*)
+            printf 'installed\tab\t1.0\thttps://ab\tShort ab\n'
+            printf 'installed\tab\t1.0\thttps://ab\tShort ab\n'
+            printf 'config-files\tgone\t1.0\t\tRemoved\n'
+            printf 'installed\tlocal\t3\t\tNot in apt\n' ;;
+        "apt-cache search "*) printf 'zz - Long zz\nab - Long ab\n' ;;
+        "apt-cache show "*)
+            printf 'Package: zz\nVersion: 9\nDescription-en: Long zz\n more: text\nDescription-md5: 123\n\n'
+            printf 'Package: ab\nVersion: 1.1\nHomepage: https://ab\nDescription: Long ab\n\n' ;;
+        "pacman -Q --"*|"pacman -Q") printf 'ab 1-1\nlocal 3-1\n' ;;
+        "pacman -Sl") printf 'core ab 2-1 [installed: 1-1]\nextra ab 1-9\nextra zz 9-1\n' ;;
+        "pacman -Ss "*|"yay -Ss "*) printf 'core/ab 2-1 (grp) [installed: 1-1]\n    The ab\nextra/zz 9-1\n    The zz\n' ;;
+        "pacman -Qs "*) printf 'local/ab 1-1 (grp)\n    The ab\n' ;;
+        "pacman -Qi "*)
+            printf 'Name            : ab\nVersion         : 1-1\nDescription     : The ab\n'
+            printf 'URL             : https://ab\nOptional Deps   : x: for x\n                  y: for y\n\n'
+            printf 'Name            : local\nVersion         : 3-1\nDescription     : None\n\n' ;;
+        "pacman -Si "*|"yay -Si "*)
+            printf 'Repository      : extra\nName            : zz\nVersion         : 9-1\n'
+            printf 'Description     : The long\n                  zz\nURL             : https://zz\n\n' ;;
+    esac
+    exit 0
+fi
 case $name in
     apt) echo "Listing..."; [ -n "$NOTHING" ] || echo "a/stable" ;;
     apt-cache) echo "a - b" ;;
@@ -49,12 +77,22 @@ ROOT="root:" exec "$@"
 STUB
 chmod +x "$work/stub" "$work/bin/sudo"
 for tool in emerge eix eix-update equery eselect portageq apt apt-cache dpkg pacman pactree \
-    apt-get paccache pgrep du find eclean-dist eclean-pkg eclean-kernel; do
+    dpkg-query apt-get paccache pgrep du find eclean-dist eclean-pkg eclean-kernel; do
     cp "$work/stub" "$work/bin/$tool"
 done
 
 R=root:
 [ "$(id -u)" = 0 ] && R=
+
+# prints <json lines>: the last run printed exactly this array
+prints() {
+    count=$((count + 1))
+    wanted="[$nl$1$nl]"
+    [ "$(cat "$work/out")" = "$wanted" ] && return
+    failed=$((failed + 1))
+    printf 'FAIL: expected output:\n%s\ngot:\n' "$wanted"
+    cat "$work/out"
+}
 
 # expect <exit code> <expected log> <altpkg arguments...>
 expect() {
@@ -148,6 +186,24 @@ expect 0 "equery [depends] [a]" depends a
 FAIL=eix expect 1 "eix [a]" search a
 FAIL=eix EIX_DB=/nonexistent expect 1 "eix [a]" search a
 says "altpkg update"
+
+# JSON
+format='<category>/<name>\t<installedversions:ALTPKG_INSTALLED>\t<bestversion:ALTPKG_VERSION>\t<bestversion:ALTPKG_REPOSITORY>\t<homepage>\t<description>\n'
+eix="eix [--nocolor] [--pure-packages] [--format] [$format]"
+export JSON=1
+expect 0 "$eix [-I] [-e] [a]" search -ie --json a
+prints '  {"name": "a/b", "installed": ["1", "2"], "available": "2", "repository": "gentoo", "homepage": "https://a", "description": "Say \"hi\" \\ ó \ufffd"},
+  {"name": "a/c", "installed": [], "available": null, "repository": null, "homepage": null, "description": null}'
+expect 0 "$eix [-I]" list -j
+expect 0 "$eix [-e] [a]" info -j a
+FAIL=eix expect 1 "$eix [a]" search -j a
+says "[]"
+expect 1 "" files -j a
+without eix
+expect 1 "" list -j
+says "app-portage/eix"
+restore
+unset JSON
 
 # overlays
 expect 0 "eselect [repository] [list] [-i]" overlay
@@ -265,6 +321,25 @@ expect 1 "" install -b a
 says "only supported on Gentoo"
 FAIL=apt FAIL_CODE=100 expect 100 "${R}apt [install] [a]" install a
 
+export JSON=1
+query='dpkg-query [-W] [-f] [${db:Status-Status}\t${Package}\t${Version}\t${Homepage}\t${binary:Summary}\n]'
+show="apt-cache [show] [--no-all-versions]"
+ab='"homepage": "https://ab", "description":'
+zz='  {"name": "zz", "installed": [], "available": "9", "repository": null, "homepage": null, "description": "Long zz"}'
+expect 0 "apt-cache [search] [a]$nl$show [zz] [ab]$nl$query" search -j a
+prints "$zz,
+  {\"name\": \"ab\", \"installed\": [\"1.0\"], \"available\": \"1.1\", \"repository\": null, $ab \"Long ab\"}"
+expect 0 "apt-cache [search] [--names-only] [^a\+\$]$nl$show [zz] [ab]$nl$query" search -je a+
+expect 0 "$query$nl$show [ab] [local]" list -j
+prints "  {\"name\": \"ab\", \"installed\": [\"1.0\"], \"available\": \"1.1\", \"repository\": null, $ab \"Short ab\"},
+  {\"name\": \"local\", \"installed\": [\"3\"], \"available\": null, \"repository\": null, \"homepage\": null, \"description\": \"Not in apt\"}"
+expect 0 "$query [*a*]$nl$show [ab] [local]" search -ij a
+expect 0 "$show [ab]$nl$query" info -j ab
+expect 1 "" search -ijd a
+FAIL=apt-cache FAIL_CODE=100 expect 100 "$show [a]$nl$query" info -j a
+says "[]"
+unset JSON
+
 # Arch
 export ALTPKG_DISTRO=arch
 expect 0 "${R}pacman [-S] [a]" install a
@@ -299,6 +374,22 @@ without pactree
 expect 1 "" depends a
 says "altpkg install pacman-contrib"
 restore
+export JSON=1
+ab='  {"name": "ab", "installed": ["1-1"], "available": "2-1", "repository": "core", "homepage": null, "description": "The ab"}'
+zz='  {"name": "zz", "installed": [], "available": "9-1", "repository": "extra", "homepage": null, "description": "The zz"}'
+expect 0 "pacman [-Ss] [--color] [never] [a]${nl}pacman [-Q]" search -j a
+prints "$ab,$nl$zz"
+expect 0 "pacman [-Ss] [--color] [never] [^zz\$]${nl}pacman [-Q]" search -je zz
+prints "$zz"
+expect 0 "pacman [-Qs] [--color] [never] [a]${nl}pacman [-Sl]" search -ij a
+prints "$ab"
+expect 0 "pacman [-Qi] [--color] [never]${nl}pacman [-Sl]" list -j
+prints '  {"name": "ab", "installed": ["1-1"], "available": "2-1", "repository": "core", "homepage": "https://ab", "description": "The ab"},
+  {"name": "local", "installed": ["3-1"], "available": null, "repository": null, "homepage": null, "description": null}'
+expect 0 "pacman [-Si] [--color] [never] [zz]${nl}pacman [-Q]" info -j zz
+prints '  {"name": "zz", "installed": [], "available": "9-1", "repository": "extra", "homepage": "https://zz", "description": "The long zz"}'
+expect 0 "pacman [-Qi] [--color] [never] [aur]${nl}pacman [-Sl]" info -j aur
+unset JSON
 cp "$work/stub" "$work/bin/yay"
 if [ -n "$R" ]; then
     expect 0 "yay [-S] [a]" install a
@@ -310,6 +401,8 @@ if [ -n "$R" ]; then
     says "this one"
     grep -q "not this" "$work/out" && { echo "FAIL: inexact match"; failed=$((failed + 1)); }
     expect 1 "" search -e b
+    JSON=1 expect 0 "yay [-Ss] [--color] [never] [zz]${nl}pacman [-Q]" search -je zz
+    JSON=1 expect 0 "yay [-Si] [--color] [never] [zz]${nl}pacman [-Q]" info -j zz
 else
     expect 0 "pacman [-S] [a]" install a
 fi

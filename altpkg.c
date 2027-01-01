@@ -54,6 +54,7 @@ typedef struct {
     int all;
     int force;
     int kernels;
+    int json;
     Args names;  // positional arguments
     Args extra;  // everything after "--", passed on untouched
 } Options;
@@ -68,7 +69,7 @@ static const OptionName OPTION_NAMES[] = {
     {'1', "oneshot"},   {'p', "pretend"},     {'y', "yes"},
     {'i', "installed"}, {'d', "description"}, {'e', "exact"},
     {'a', "all"},       {'f', "force"},
-    {'k', "kernels"},
+    {'k', "kernels"},     {'j', "json"},
 };
 
 /* ---------- argument vectors ---------- */
@@ -199,12 +200,18 @@ static int runRoot(Args args) {
     return run(full);
 }
 
-// Run a command with no visible output and store its stdout (truncated to size).
-// Frees args.
-static int capture(Args args, char* buffer, size_t size) {
+// Run a command and store its whole stdout in a new string, which the caller
+// frees. Its stderr stays visible unless quiet is set. Frees args.
+static int captureAll(Args args, int quiet, char** output) {
     int fds[2];
-    size_t used = 0;
-    buffer[0] = '\0';
+    size_t used = 0, capacity = 4096;
+    char* text = malloc(capacity);
+    if (!text) {
+        fprintf(stderr, "Error: Out of memory.\n");
+        exit(1);
+    }
+    text[0] = '\0';
+    *output = text;
     if (pipe(fds) != 0) {
         freeArgs(&args);
         return 1;
@@ -212,7 +219,7 @@ static int capture(Args args, char* buffer, size_t size) {
     fflush(NULL);
     pid_t pid = fork();
     if (pid == 0) {
-        int null = open("/dev/null", O_WRONLY);
+        int null = quiet ? open("/dev/null", O_WRONLY) : -1;
         if (null >= 0) dup2(null, STDERR_FILENO);
         dup2(fds[1], STDOUT_FILENO);
         close(fds[0]);
@@ -222,18 +229,35 @@ static int capture(Args args, char* buffer, size_t size) {
     close(fds[1]);
     int result = 1;
     if (pid > 0) {
-        char chunk[512];
         ssize_t got;
-        while ((got = read(fds[0], chunk, sizeof(chunk))) > 0 || (got < 0 && errno == EINTR)) {
-            for (ssize_t i = 0; i < got; i++) {
-                if (used + 1 < size) buffer[used++] = chunk[i];
+        while ((got = read(fds[0], text + used, capacity - used - 1)) > 0 ||
+               (got < 0 && errno == EINTR)) {
+            if (got > 0) used += (size_t)got;
+            if (capacity - used > 1) continue;
+            capacity *= 2;
+            char* bigger = realloc(text, capacity);
+            if (!bigger) {
+                fprintf(stderr, "Error: Out of memory.\n");
+                exit(1);
             }
+            text = bigger;
         }
-        buffer[used] = '\0';
+        text[used] = '\0';
+        *output = text;
         result = waitFor(pid);
     }
     close(fds[0]);
     freeArgs(&args);
+    return result;
+}
+
+// Run a command with no visible output and store its stdout (truncated to size).
+// Frees args.
+static int capture(Args args, char* buffer, size_t size) {
+    char* output;
+    int result = captureAll(args, 1, &output);
+    snprintf(buffer, size, "%s", output);
+    free(output);
     return result;
 }
 
@@ -306,6 +330,7 @@ static void applyOption(Options* opts, char letter) {
         case 'a': opts->all = 1; break;
         case 'f': opts->force = 1; break;
         case 'k': opts->kernels = 1; break;
+        case 'j': opts->json = 1; break;
     }
 }
 
@@ -358,6 +383,218 @@ static int parseOptions(Options* opts, const char* cmd, const char* allowed, con
         }
     }
     return 0;
+}
+
+/* ---------- JSON output ---------- */
+
+// Strings are NULL if unknown and point into the buffers of the list
+typedef struct {
+    const char* name;
+    const char* installed;  // versions separated by spaces
+    const char* available;
+    const char* repository;
+    const char* homepage;
+    const char* description;
+} Package;
+
+typedef struct {
+    Package* items;
+    size_t count;
+    size_t capacity;
+    Args buffers;
+} PackageList;
+
+static Package* addPackage(PackageList* list, const char* name) {
+    if (list->count == list->capacity) {
+        size_t capacity = list->capacity ? list->capacity * 2 : 64;
+        Package* items = realloc(list->items, capacity * sizeof(*items));
+        if (!items) {
+            fprintf(stderr, "Error: Out of memory.\n");
+            exit(1);
+        }
+        list->items = items;
+        list->capacity = capacity;
+    }
+    Package* package = &list->items[list->count++];
+    memset(package, 0, sizeof(*package));
+    package->name = name;
+    return package;
+}
+
+static void freePackages(PackageList* list) {
+    for (size_t i = 0; i < list->buffers.count; i++) free((char*)list->buffers.items[i]);
+    freeArgs(&list->buffers);
+    free(list->items);
+    memset(list, 0, sizeof(*list));
+}
+
+// Run a command and return its output, which lives as long as the list
+static char* captureFor(PackageList* list, Args args, int* result) {
+    char* output;
+    *result = captureAll(args, 0, &output);
+    addArg(&list->buffers, output);
+    return output;
+}
+
+// Cut the next field off the text. Returns NULL after the last one.
+static char* nextField(char** text, char separator) {
+    char* field = *text;
+    if (!field) return NULL;
+    char* end = strchr(field, separator);
+    if (end) *end++ = '\0';
+    *text = end;
+    return field;
+}
+
+static const char* orNull(const char* text) {
+    return text && *text ? text : NULL;
+}
+
+static int comparePackages(const void* a, const void* b) {
+    return strcmp(((const Package*)a)->name, ((const Package*)b)->name);
+}
+
+// The list must be sorted with comparePackages
+static const Package* findPackage(const PackageList* list, const char* name) {
+    Package key = {0};
+    key.name = name;
+    if (list->count == 0) return NULL;
+    return bsearch(&key, list->items, list->count, sizeof(key), comparePackages);
+}
+
+static void sortPackages(PackageList* list) {
+    if (list->count > 0) qsort(list->items, list->count, sizeof(*list->items), comparePackages);
+}
+
+// Parse blocks of "Key: value" lines separated by empty lines, as printed by
+// apt-cache show, pacman -Qi and pacman -Si. With wrapped set, indented lines
+// continue the description.
+static void parseBlocks(PackageList* list, char* text, int wrapped) {
+    Package block = {0};
+    char* description = NULL;
+    int last = 0, inDescription = 0;
+    while (!last) {
+        char* line = nextField(&text, '\n');
+        last = line == NULL;
+        if (last || line[0] == '\0') {
+            if (block.name) *addPackage(list, block.name) = block;
+            memset(&block, 0, sizeof(block));
+            description = NULL;
+            inDescription = 0;
+            continue;
+        }
+        if (line[0] == ' ') {
+            if (wrapped && inDescription && description) {
+                // Move it up to the end of the text; it only gets shorter
+                line += strspn(line, " ");
+                size_t length = strlen(description);
+                description[length] = ' ';
+                memmove(description + length + 1, line, strlen(line) + 1);
+            }
+            continue;
+        }
+        char* value = strchr(line, ':');
+        if (!value) continue;
+        char* end = value;
+        while (end > line && end[-1] == ' ') end--;
+        *end = '\0';
+        value++;
+        value += strspn(value, " ");
+        inDescription = 0;
+        if (*value == '\0' || strcmp(value, "None") == 0) continue;
+
+        if (strcmp(line, "Package") == 0 || strcmp(line, "Name") == 0) {
+            block.name = value;
+        } else if (strcmp(line, "Version") == 0) {
+            block.available = value;
+        } else if (strcmp(line, "Repository") == 0) {
+            block.repository = value;
+        } else if (strcmp(line, "Homepage") == 0 || strcmp(line, "URL") == 0) {
+            block.homepage = value;
+        } else if (strncmp(line, "Description", 11) == 0 && strcmp(line, "Description-md5") != 0) {
+            block.description = description = value;
+            inDescription = 1;
+        }
+    }
+}
+
+// Length of the UTF-8 sequence at the start of the text, 0 if it is not valid
+static size_t utf8Length(const unsigned char* text) {
+    size_t length = text[0] < 0x80 ? 1 : text[0] >= 0xC2 && text[0] < 0xE0 ? 2
+                  : text[0] >= 0xE0 && text[0] < 0xF0 ? 3
+                  : text[0] >= 0xF0 && text[0] < 0xF5 ? 4 : 0;
+    for (size_t i = 1; i < length; i++) {
+        if ((text[i] & 0xC0) != 0x80) return 0;
+    }
+    // Overlong forms, surrogates and values above U+10FFFF
+    if ((text[0] == 0xE0 && text[1] < 0xA0) || (text[0] == 0xED && text[1] > 0x9F) ||
+        (text[0] == 0xF0 && text[1] < 0x90) || (text[0] == 0xF4 && text[1] > 0x8F)) {
+        return 0;
+    }
+    return length;
+}
+
+static void printJsonString(const char* text, size_t size) {
+    const unsigned char* p = (const unsigned char*)text;
+    const unsigned char* end = p + size;
+    putchar('"');
+    while (p < end) {
+        size_t length = utf8Length(p);
+        if (length == 0) {
+            printf("\\ufffd");
+            length = 1;
+        } else if (*p == '"' || *p == '\\') {
+            printf("\\%c", *p);
+        } else if (*p < 0x20) {
+            printf("\\u%04x", *p);
+        } else {
+            fwrite(p, 1, length, stdout);
+        }
+        p += length;
+    }
+    putchar('"');
+}
+
+static void printJsonField(const char* key, const char* value) {
+    printf(", \"%s\": ", key);
+    if (value) {
+        printJsonString(value, strlen(value));
+    } else {
+        printf("null");
+    }
+}
+
+// Print the packages as an array and free them. An empty one is a failure, like
+// a search without matches: 'result' is the exit code of the package manager.
+static int printJson(PackageList* list, int result) {
+    printf("[");
+    for (size_t i = 0; i < list->count; i++) {
+        const Package* package = &list->items[i];
+        printf("%s\n  {\"name\": ", i > 0 ? "," : "");
+        printJsonString(package->name, strlen(package->name));
+        printf(", \"installed\": [");
+        const char* version = package->installed ? package->installed : "";
+        for (int first = 1; *(version += strspn(version, " ")); first = 0) {
+            size_t length = strcspn(version, " ");
+            if (!first) printf(", ");
+            printJsonString(version, length);
+            version += length;
+        }
+        printf("]");
+        printJsonField("available", package->available);
+        printJsonField("repository", package->repository);
+        printJsonField("homepage", package->homepage);
+        printJsonField("description", package->description);
+        printf("}");
+    }
+    printf("%s]\n", list->count > 0 ? "\n" : "");
+    if (list->count > 0) {
+        result = 0;
+    } else if (result == 0) {
+        result = 1;
+    }
+    freePackages(list);
+    return result;
 }
 
 /* ---------- cleaning ---------- */
@@ -566,8 +803,7 @@ static int gentooCleanCommand(const Options* opts) {
 }
 
 // eix exits with 1 both for "no matches" and for a missing database
-static int runEix(Args args) {
-    int result = run(args);
+static int checkEix(int result) {
     if (result == 1) {
         char path[4096];
         if (eixDatabasePath(path, sizeof(path)) == 0 && access(path, R_OK) != 0) {
@@ -577,16 +813,59 @@ static int runEix(Args args) {
     return result;
 }
 
+static int runEix(Args args) {
+    return checkEix(run(args));
+}
+
+static void addEixFilters(Args* args, const Options* opts) {
+    if (opts->installed) addArg(args, "-I");
+    if (opts->exact) addArg(args, "-e");
+    if (opts->description) {
+        addArg(args, "-s");
+        addArg(args, "-S");
+    }
+}
+
+// search, info and list as JSON
+static int gentooJson(CommandId id, const Options* opts) {
+    if (requireTool("eix", "app-portage/eix") != 0) return 1;
+
+    // eix takes the formats of versions from variables
+    setenv("ALTPKG_INSTALLED", "<version> ", 1);
+    setenv("ALTPKG_VERSION", "<version>", 1);
+    setenv("ALTPKG_REPOSITORY", "<overlayplainname*>", 1);
+    setenv("EIX_LIMIT", "0", 1);
+    setenv("EIX_LIMIT_COMPACT", "0", 1);
+    Args args = ARGS("eix", "--nocolor", "--pure-packages", "--format",
+                     "<category>/<name>\\t<installedversions:ALTPKG_INSTALLED>\\t"
+                     "<bestversion:ALTPKG_VERSION>\\t<bestversion:ALTPKG_REPOSITORY>\\t"
+                     "<homepage>\\t<description>\\n");
+    if (id == CMD_LIST) addArg(&args, "-I");
+    if (id == CMD_INFO) addArg(&args, "-e");
+    addEixFilters(&args, opts);
+    addAll(&args, &opts->names);
+
+    PackageList list = {0};
+    int result;
+    char* text = captureFor(&list, args, &result);
+    for (char* line; (line = nextField(&text, '\n'));) {
+        if (!strchr(line, '\t')) continue;
+        Package* package = addPackage(&list, nextField(&line, '\t'));
+        package->installed = nextField(&line, '\t');
+        package->available = orNull(nextField(&line, '\t'));
+        package->repository = orNull(nextField(&line, '\t'));
+        char* homepages = nextField(&line, '\t');
+        package->homepage = orNull(nextField(&homepages, ' '));
+        package->description = orNull(line);
+    }
+    return printJson(&list, checkEix(result));
+}
+
 static int gentooSearch(const Options* opts) {
     const char* pattern = opts->names.items[0];
     if (commandExists("eix")) {
         Args args = ARGS("eix");
-        if (opts->installed) addArg(&args, "-I");
-        if (opts->exact) addArg(&args, "-e");
-        if (opts->description) {
-            addArg(&args, "-s");
-            addArg(&args, "-S");
-        }
+        addEixFilters(&args, opts);
         addArg(&args, pattern);
         return runEix(args);
     }
@@ -793,10 +1072,6 @@ static int debianClean(const Options* opts) {
 
 static int debianSearch(const Options* opts) {
     const char* text = opts->names.items[0];
-    if (opts->installed && opts->description) {
-        fprintf(stderr, "Error: Options -i and -d cannot be combined on Debian.\n");
-        return 1;
-    }
 
     Args args, probe = {0};
     char* pattern;
@@ -827,6 +1102,94 @@ static int debianSearch(const Options* opts) {
     return result;
 }
 
+// Installed packages, all or only those that match a shell pattern
+static int debianInstalled(PackageList* list, const char* pattern) {
+    Args args = ARGS("dpkg-query", "-W", "-f",
+                     "${db:Status-Status}\\t${Package}\\t${Version}\\t${Homepage}\\t"
+                     "${binary:Summary}\\n");
+    if (pattern) addArg(&args, pattern);
+    int result;
+    char* text = captureFor(list, args, &result);
+    for (char* line; (line = nextField(&text, '\n'));) {
+        if (strcmp(nextField(&line, '\t'), "installed") != 0 || !line) continue;
+        const char* name = nextField(&line, '\t');
+        const char* version = nextField(&line, '\t');
+        // The same package for several architectures is listed in a row
+        if (list->count > 0 && strcmp(list->items[list->count - 1].name, name) == 0) continue;
+        Package* package = addPackage(list, name);
+        package->installed = version;
+        package->homepage = orNull(nextField(&line, '\t'));
+        package->description = orNull(line);
+    }
+    return result;
+}
+
+// What apt would install for these names, in the same order
+static int debianAvailable(PackageList* list, const Args* names) {
+    int result = 0;
+    for (size_t i = 0; i < names->count;) {
+        Args args = ARGS("apt-cache", "show", "--no-all-versions");
+        // In parts, as the length of a command line is limited
+        for (size_t end = i + 5000; i < end && i < names->count; i++) addArg(&args, names->items[i]);
+        int code;
+        char* text = captureFor(list, args, &code);
+        parseBlocks(list, text, 0);
+        if (code != 0) result = code;
+    }
+    return result;
+}
+
+// search, info and list as JSON
+static int debianJson(CommandId id, const Options* opts) {
+    PackageList list = {0}, other = {0};
+    Args names = {0};
+    char* pattern = NULL;
+    int result;
+
+    if (id == CMD_LIST || opts->installed) {
+        if (id == CMD_SEARCH) {
+            pattern = opts->exact ? wrapPattern("", opts->names.items[0], "", 0)
+                                  : wrapPattern("*", opts->names.items[0], "*", 0);
+        }
+        result = debianInstalled(&list, pattern);
+        for (size_t i = 0; i < list.count; i++) addArg(&names, list.items[i].name);
+        debianAvailable(&other, &names);
+        sortPackages(&other);
+        for (size_t i = 0; i < list.count; i++) {
+            const Package* found = findPackage(&other, list.items[i].name);
+            if (found) list.items[i].available = found->available;
+        }
+    } else {
+        if (id == CMD_SEARCH) {
+            Args args = ARGS("apt-cache", "search");
+            if (opts->exact) addArg(&args, "--names-only");
+            pattern = opts->exact ? wrapPattern("^", opts->names.items[0], "$", 1)
+                                  : wrapPattern("", opts->names.items[0], "", 0);
+            addArg(&args, pattern);
+            char* text = captureFor(&other, args, &result);
+            for (char* line; (line = nextField(&text, '\n'));) {
+                if (strchr(line, ' ')) addArg(&names, nextField(&line, ' '));
+            }
+        } else {
+            result = 0;
+            addAll(&names, &opts->names);
+        }
+        int code = debianAvailable(&list, &names);
+        if (result == 0) result = code;
+        debianInstalled(&other, NULL);
+        sortPackages(&other);
+        for (size_t i = 0; i < list.count; i++) {
+            const Package* found = findPackage(&other, list.items[i].name);
+            if (found) list.items[i].installed = found->installed;
+        }
+    }
+    result = printJson(&list, result);
+    freePackages(&other);
+    freeArgs(&names);
+    free(pattern);
+    return result;
+}
+
 // With merged /usr the same file may be recorded as /bin/x or /usr/bin/x
 static int debianOwner(const char* file) {
     char* other = NULL;
@@ -849,6 +1212,11 @@ static int debianOwner(const char* file) {
 
 static int runDebian(CommandId id, const Options* opts) {
     int result = 0;
+    if (opts->installed && opts->description) {
+        fprintf(stderr, "Error: Options -i and -d cannot be combined on Debian.\n");
+        return 1;
+    }
+    if (opts->json) return debianJson(id, opts);
     switch (id) {
         case CMD_INSTALL: return report("Install", runApt(ARGS("apt", "install"), opts));
         case CMD_REMOVE:  return report("Remove", runApt(ARGS("apt", "remove"), opts));
@@ -977,6 +1345,107 @@ static int archInfo(const char* package) {
     return run(ARGS(useYay() ? "yay" : "pacman", "-Si", package));
 }
 
+// Lines of "repository name version", the first repository with a package wins
+static void archRepositories(PackageList* list) {
+    int result;
+    char* text = captureFor(list, ARGS("pacman", "-Sl"), &result);
+    for (char* line; (line = nextField(&text, '\n'));) {
+        const char* repository = nextField(&line, ' ');
+        const char* name = nextField(&line, ' ');
+        const char* version = nextField(&line, ' ');
+        if (!version) continue;
+        Package* package = addPackage(list, name);
+        package->repository = repository;
+        package->available = version;
+    }
+}
+
+// Parse "repository/name version ..." lines, each with an indented description
+static void parseArchSearch(PackageList* list, char* text, const char* exact) {
+    Package* package = NULL;
+    for (char* line; (line = nextField(&text, '\n'));) {
+        if (line[0] == ' ') {
+            if (package && !package->description) package->description = orNull(line + strspn(line, " "));
+            continue;
+        }
+        package = NULL;
+        if (!strchr(line, '/')) continue;
+        const char* repository = nextField(&line, '/');
+        const char* name = nextField(&line, ' ');
+        const char* version = nextField(&line, ' ');
+        if (!version || (exact && strcmp(name, exact) != 0)) continue;
+        package = addPackage(list, name);
+        package->repository = repository;
+        package->available = version;
+    }
+}
+
+// search, info and list as JSON
+static int archJson(CommandId id, const Options* opts) {
+    PackageList list = {0}, other = {0};
+    const char* text = opts->names.count > 0 ? opts->names.items[0] : NULL;
+    const char* tool = useYay() ? "yay" : "pacman";
+    int result, local = id == CMD_LIST || opts->installed;
+
+    // The output is parsed, so it must not be translated
+    unsetenv("LANGUAGE");
+    setenv("LC_ALL", "C.UTF-8", 1);
+
+    if (id == CMD_SEARCH) {
+        // yay knows no regular expressions; inexact matches are dropped later
+        int regex = opts->exact && (local || strcmp(tool, "pacman") == 0);
+        char* pattern = regex ? wrapPattern("^", text, "$", 1) : wrapPattern("", text, "", 0);
+        Args args = ARGS(local ? "pacman" : tool, local ? "-Qs" : "-Ss", "--color", "never", pattern);
+        parseArchSearch(&list, captureFor(&list, args, &result), opts->exact ? text : NULL);
+        free(pattern);
+    } else {
+        char ignored[16];
+        if (id == CMD_INFO) local = capture(ARGS("pacman", "-Q", text), ignored, sizeof(ignored)) == 0;
+        Args args = ARGS(local ? "pacman" : tool, local ? "-Qi" : "-Si", "--color", "never");
+        if (text) addArg(&args, text);
+        parseBlocks(&list, captureFor(&list, args, &result), 1);
+    }
+
+    if (local) {
+        // So far these are the installed versions. Look each package up in the
+        // repositories; a linear search would be slow, and the sort is not stable
+        archRepositories(&other);
+        PackageList first = {0};
+        for (size_t i = 0; i < list.count; i++) {
+            list.items[i].installed = list.items[i].available;
+            list.items[i].available = NULL;
+            list.items[i].repository = NULL;
+            addPackage(&first, list.items[i].name);
+        }
+        sortPackages(&first);
+        for (size_t i = 0; i < other.count; i++) {
+            Package* found = (Package*)findPackage(&first, other.items[i].name);
+            if (found && !found->available) *found = other.items[i];
+        }
+        for (size_t i = 0; i < list.count; i++) {
+            const Package* found = findPackage(&first, list.items[i].name);
+            list.items[i].available = found->available;
+            list.items[i].repository = found->repository;
+        }
+        freePackages(&first);
+    } else {
+        int code;
+        char* installed = captureFor(&other, ARGS("pacman", "-Q"), &code);
+        for (char* line; (line = nextField(&installed, '\n'));) {
+            const char* name = nextField(&line, ' ');
+            if (line) addPackage(&other, name)->installed = nextField(&line, ' ');
+        }
+        sortPackages(&other);
+        for (size_t i = 0; i < list.count; i++) {
+            const Package* found = findPackage(&other, list.items[i].name);
+            if (found) list.items[i].installed = found->installed;
+        }
+    }
+    result = printJson(&list, result);
+    freePackages(&other);
+    return result;
+}
+
 static int archDepends(const Args* names) {
     if (requireTool("pactree", "pacman-contrib") != 0) return 1;
     int result = 0;
@@ -998,6 +1467,7 @@ static int archClean(const Options* opts) {
 }
 
 static int runArch(CommandId id, const Options* opts) {
+    if (opts->json) return archJson(id, opts);
     switch (id) {
         case CMD_INSTALL: return report("Install", runPacman("-S", opts, &opts->names));
         case CMD_REMOVE:  return report("Remove", runPacman("-R", opts, &opts->names));
@@ -1051,6 +1521,7 @@ static void printHelp(void) {
         "  -i, --installed        Only installed packages (search)\n"
         "  -d, --description      Search descriptions too, always on for Debian and Arch (search)\n"
         "  -e, --exact            Match the exact name (search)\n"
+        "  -j, --json             Print JSON for other programs (search, info, list)\n"
         "  --                     Pass everything after it to the package manager\n"
         "\n"
         "Gentoo only:\n"
@@ -1091,9 +1562,9 @@ static const Command COMMANDS[] = {
     {"purge", CMD_PURGE, 0, ANY, 1, "py", "py"},
     {"update", CMD_UPDATE, 0, 0, 0, "", ""},
     {"upgrade", CMD_UPGRADE, 0, 0, 1, "bBspy", "py"},
-    {"search", CMD_SEARCH, 1, 1, 0, "ide", "ide"},
-    {"info", CMD_INFO, 1, 1, 0, "", ""},
-    {"list", CMD_LIST, 0, 0, 0, "", ""},
+    {"search", CMD_SEARCH, 1, 1, 0, "idej", "idej"},
+    {"info", CMD_INFO, 1, 1, 0, "j", "j"},
+    {"list", CMD_LIST, 0, 0, 0, "j", "j"},
     {"files", CMD_FILES, 1, ANY, 0, "", ""},
     {"owner", CMD_OWNER, 1, ANY, 0, "", ""},
     {"depends", CMD_DEPENDS, 1, ANY, 0, "", ""},
@@ -1101,6 +1572,7 @@ static const Command COMMANDS[] = {
 };
 
 static int runGentoo(CommandId id, const Options* opts) {
+    if (opts->json) return gentooJson(id, opts);
     switch (id) {
         case CMD_INSTALL: return gentooInstall(opts);
         case CMD_REMOVE:  return report("Remove", gentooDepclean(opts, &opts->names));

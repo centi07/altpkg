@@ -23,6 +23,18 @@ check() {
         tail -n 20 "$out"
     fi
 }
+# json <jq condition on the array> <altpkg arguments...>; needs jq
+json() {
+    condition=$1
+    shift
+    if "$altpkg" "$@" --json > "$out" 2> /dev/null < /dev/null && jq -e "$condition" "$out" > /dev/null; then
+        echo "ok: $* --json"
+    else
+        failed=$((failed + 1))
+        echo "FAIL: $* --json is not: $condition"
+        head -n 20 "$out"
+    fi
+}
 present() { [ -x /usr/bin/jq ] || { failed=$((failed + 1)); echo "FAIL: jq is missing"; }; }
 absent() { [ -x /usr/bin/jq ] && { failed=$((failed + 1)); echo "FAIL: jq is still there"; }; }
 
@@ -50,6 +62,15 @@ check 1 "" search zzznope
 check 1 "" search -i zzznope
 check 0 "jq" info jq
 check 0 "jq" list
+full='.installed[0] != null and .available == .installed[0] and .description != null and (.homepage | startswith("http"))'
+json "length == 1 and .[0].name == \"jq\" and (.[0] | $full)" info jq
+json "any(.[]; .name == \"jq\" and $full)" list
+json "any(.[]; .name == \"jq\" and $full)" search -i jq
+json 'any(.[]; .name == "jq" and .installed[0] != null and .available == .installed[0])' search jq
+json 'length == 1 and .[0].name == "jq"' search -e jq
+json 'length == 1 and .[0].installed == [] and .[0].available != null and .[0].description != null' info nano
+json 'length > 5000' search .
+check 1 "[]" search --json zzznope
 check 0 "/usr/bin/jq" files jq
 check 0 "jq" owner /usr/bin/jq
 check 0 "coreutils" owner /bin/ls
