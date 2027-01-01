@@ -36,6 +36,10 @@ case "$name $*" in
         printf '%s\n' "" "These are the packages that would be merged, in order:" "" "$PLAN"
         exit "${PLAN_CODE:-0}" ;;
     "eix --nocolor --pure-packages --only-names -u") printf "$NEWER" ;;
+    "du -sh "*) printf '8,0K\t%s\n' "$3" ;;
+    "eclean-dist --deep") printf '%s\n' ">>> Cleaning distfiles..." " [   19.5 K ] a.tar.gz" " ===========" \
+        " [    5.3 M ] Total space from 18 files were freed in the distfiles directory" ;;
+    "eclean-pkg --deep") printf '%s\n' "$PACKAGES" ;;
     "pgrep "*) printf '%s\n' "${PROCS-7 python emerge -a x-p --deep}"; exit "${PGREP:-1}" ;;
     "eix --print EIX_CACHEFILE") echo "${EIX_DB:-/dev/null}"; exit 0 ;;
 esac
@@ -146,6 +150,13 @@ says() {
     failed=$((failed + 1))
     echo "FAIL: output does not contain: $1"
     cat "$work/out"
+}
+
+says_not() {
+    count=$((count + 1))
+    grep -qF -- "$1" "$work/out" || return
+    failed=$((failed + 1))
+    echo "FAIL: output contains: $1"
 }
 
 without() { mkdir -p "$work/off"; for t in "$@"; do mv "$work/bin/$t" "$work/off/"; done; }
@@ -316,7 +327,7 @@ says "app-eselect/eselect-repository"
 
 # clean: du and find are fake too, nothing is ever deleted
 export FAKE=$work/fake
-mkdir -p "$FAKE/portage" "$FAKE/binpkgs"
+mkdir -p "$FAKE/portage/a" "$FAKE/binpkgs"
 preview="du [-sh] [$FAKE/portage/]${nl}eclean-dist [--deep] [--pretend]${nl}eclean-pkg [--deep] [--pretend]"
 cleaned="${R}find [$FAKE/portage/] [-xdev] [-mindepth] [1] [-delete]$nl${R}eclean-dist [--deep]$nl${R}eclean-pkg [--deep]"
 expect 0 "$preview" clean -p
@@ -329,7 +340,28 @@ says "Nothing was deleted"
 echo n > "$work/no"; echo y > "$work/yes"; echo > "$work/enter"
 expect 1 "$preview" clean < "$work/no"
 expect 1 "$preview" clean < "$work/enter"
-expect 0 "$preview$nl$cleaned" clean < "$work/yes"
+says "=== 3/3 Binary packages ==="
+says "Delete everything listed above?"
+PACKAGES=">>> Your packages directory was already clean."
+export PACKAGES
+confirmed="$preview$nl${R}du [-sh] [$FAKE/portage/]$nl$cleaned"
+expect 0 "$confirmed" clean < "$work/yes"
+says "1/3 Build files: freed 8,0K"
+says "2/3 Source archives: freed 5.3 M (files: 18)"
+says "3/3 Binary packages: nothing to delete"
+says_not "a.tar.gz"
+PACKAGES=" [  328.3 M ] Total space from 134 files were freed in the packages directory
+ [    1.0 K ] 2 invalid binpkgs were removed from the packages directory"
+expect 0 "$confirmed" clean < "$work/yes"
+says "3/3 Binary packages: freed 328.3 M (files: 134), freed 1.0 K (invalid files: 2)"
+expect 0 "$cleaned" clean -y  # without a preview it shows the files
+says "a.tar.gz"
+unset PACKAGES
+rmdir "$FAKE/portage/a"
+expect 0 "${preview#*"$nl"}$nl${cleaned#*"$nl"}" clean < "$work/yes"
+says "Nothing to delete."
+says "1/3 Build files: nothing to delete"
+mkdir "$FAKE/portage/a"
 PGREP=0 expect 1 "" clean -y
 says "process 7 python emerge -a x-p --deep"
 PGREP=0 PROCS="7 python emerge --pretend @world
@@ -344,7 +376,7 @@ PGREP=0 PROCS="7 python emerge --pretend --color=n @world
 TMPDIR_VAR= expect 1 "" clean -y
 TMPDIR_VAR=relative expect 1 "" clean -y
 FAIL=eclean-dist expect 1 "du [-sh] [$FAKE/portage/]${nl}eclean-dist [--deep] [--pretend]" clean < "$work/yes"
-rmdir "$FAKE/portage" "$FAKE/binpkgs"
+rmdir "$FAKE/portage/a" "$FAKE/portage" "$FAKE/binpkgs"
 expect 0 "${R}eclean-dist [--deep]" clean -y
 expect 1 "" clean a
 without eclean-dist eclean-kernel

@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <glob.h>
@@ -57,6 +58,7 @@ typedef struct {
     int kernels;
     int json;
     int upgradable;
+    int brief;  // not an option: clean has already shown a preview
     Args names;  // positional arguments
     Args extra;  // everything after "--", passed on untouched
 } Options;
@@ -195,23 +197,29 @@ static int run(Args args) {
     return result;
 }
 
-// Run a command as root, through sudo or doas unless we already are root
-static int runRoot(Args args) {
-    if (geteuid() == 0) return run(args);
+// Put sudo or doas in front of a command unless we already are root. Returns 0 on
+// success, and frees args otherwise.
+static int asRoot(Args* args) {
+    if (geteuid() == 0) return 0;
 
     const char* prefix = commandExists("sudo") ? "sudo" : commandExists("doas") ? "doas" : NULL;
     if (!prefix) {
         fprintf(stderr,
                 "Error: '%s' needs root, but neither 'sudo' nor 'doas' is available. "
                 "Run altpkg as root.\n",
-                args.items[0]);
-        freeArgs(&args);
+                args->items[0]);
+        freeArgs(args);
         return 1;
     }
     Args full = ARGS(prefix);
-    addAll(&full, &args);
-    freeArgs(&args);
-    return run(full);
+    addAll(&full, args);
+    freeArgs(args);
+    *args = full;
+    return 0;
+}
+
+static int runRoot(Args args) {
+    return asRoot(&args) == 0 ? run(args) : 1;
 }
 
 // Run a command and store its whole stdout in a new string, which the caller
@@ -631,6 +639,24 @@ static int confirm(const char* question) {
     return strcmp(answer, "y") == 0 || strcmp(answer, "Y") == 0 || strcmp(answer, "yes") == 0;
 }
 
+// Like captureAll, but as root. The caller frees output in any case.
+static int captureRoot(Args args, char** output) {
+    *output = NULL;
+    if (asRoot(&args) == 0) return captureAll(args, 0, output);
+    *output = calloc(1, 1);
+    if (!*output) {
+        fprintf(stderr, "Error: Out of memory.\n");
+        exit(1);
+    }
+    return 1;
+}
+
+// Heading of one of the parts of a cleanup, or the start of its line in the summary
+static void printPart(const Options* opts, int part, int parts, const char* title) {
+    printf(opts->brief ? "%d/%d %s: " : "\n=== %d/%d %s ===\n", part, parts, title);
+    fflush(stdout);
+}
+
 // The cleaning tools do not ask, so show a preview and ask here (unless -y)
 static int cleanWith(int (*clean)(const Options*), const Options* opts) {
     if (!opts->pretend && !opts->yes) {
@@ -638,10 +664,14 @@ static int cleanWith(int (*clean)(const Options*), const Options* opts) {
         preview.pretend = 1;
         int result = clean(&preview);
         if (result != 0) return report("Clean", result);
-        if (!confirm("Delete these files?")) {
+        if (!confirm("Delete everything listed above?")) {
             printf("Nothing was deleted.\n");
             return 1;
         }
+        printf("Deleting...\n");
+        Options confirmed = *opts;
+        confirmed.brief = 1;
+        return report("Clean", clean(&confirmed));
     }
     return report("Clean", clean(opts));
 }
@@ -873,6 +903,77 @@ static int isDirectory(const char* path) {
     return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
 }
 
+// Whether a directory has nothing in it. One we cannot read may have something.
+static int isEmpty(const char* path) {
+    DIR* dir = opendir(path);
+    if (!dir) return 0;
+    int empty = 1;
+    for (struct dirent* entry; empty && (entry = readdir(dir));) {
+        empty = strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0;
+    }
+    closedir(dir);
+    return empty;
+}
+
+static int cleanBuildFiles(const Options* opts, const char* dir) {
+    if (isEmpty(dir)) {
+        printf(opts->brief ? "nothing to delete\n" : "Nothing to delete.\n");
+        return 0;
+    }
+    if (opts->pretend) {
+        run(ARGS("du", "-sh", dir));  // fails if some files are not readable
+        return 0;
+    }
+    char* size = NULL;
+    if (opts->brief) captureRoot(ARGS("du", "-sh", dir), &size);
+    int result = runRoot(ARGS("find", dir, "-xdev", "-mindepth", "1", "-delete"));
+    if (opts->brief && result == 0) {
+        size[strcspn(size, "\t\n")] = '\0';
+        printf("freed %s\n", *size ? size : "all");
+    }
+    free(size);
+    return result;
+}
+
+// Run eclean-dist or eclean-pkg. The brief form prints only the totals, as the
+// preview has already shown the files.
+static int runEclean(const Options* opts, const char* tool) {
+    Args args = ARGS(tool, "--deep");
+    if (opts->pretend) addArg(&args, "--pretend");
+    if (!opts->brief) return opts->pretend ? run(args) : runRoot(args);
+
+    char* text;
+    int result = captureRoot(args, &text);
+    if (result != 0) {
+        printf("\n%s", text);
+        free(text);
+        return result;
+    }
+    int found = 0;
+    char* rest = text;
+    for (char* line; (line = nextField(&rest, '\n'));) {
+        // " [    5.3 M ] Total space from 18 files were freed in the distfiles directory"
+        // " [    1.0 K ] 2 invalid binpkgs were removed from the packages directory"
+        char size[32];
+        unsigned long files;
+        int end = 0, invalid = 0;
+        if (sscanf(line, " [ %31[0-9.] %n", size, &end) != 1) continue;
+        char unit = line[end];
+        char* message = strchr(line, ']');
+        if (!message) continue;
+        if (sscanf(message, "] Total space from %lu files were freed", &files) != 1) {
+            end = 0;
+            if (sscanf(message, "] %lu invalid binpkgs were removed%n", &files, &end) != 1 || end == 0) continue;
+            invalid = 1;
+        }
+        printf("%sfreed %s %c (%s: %lu)", found ? ", " : "", size, unit, invalid ? "invalid files" : "files", files);
+        found = 1;
+    }
+    printf(found ? "\n" : "nothing to delete\n");
+    free(text);
+    return 0;
+}
+
 static int gentooClean(const Options* opts) {
     char tmpdir[4096], pkgdir[4096], build[4200];
     if (portageDir("PORTAGE_TMPDIR", tmpdir, sizeof(tmpdir)) != 0 ||
@@ -884,25 +985,25 @@ static int gentooClean(const Options* opts) {
 
     // The slash at the end makes find enter the directory if it is a link
     snprintf(build, sizeof(build), "%s/portage/", tmpdir);
+    int hasBuild = isDirectory(build), hasPackages = isDirectory(pkgdir);
+    int part = 0, parts = 1 + hasBuild + hasPackages + opts->kernels;
     int result = 0;
-    if (isDirectory(build)) {
-        printf("Build files in %s\n", build);
-        if (opts->pretend) {
-            run(ARGS("du", "-sh", build));  // fails if some files are not readable
-        } else {
-            result = runRoot(ARGS("find", build, "-xdev", "-mindepth", "1", "-delete"));
-        }
+    if (hasBuild) {
+        printPart(opts, ++part, parts, "Build files");
+        result = cleanBuildFiles(opts, build);
     }
-
-    const char* tools[] = {"eclean-dist", "eclean-pkg"};
-    for (size_t i = 0; i < 2 && result == 0; i++) {
-        if (i == 1 && !isDirectory(pkgdir)) break;
-        Args args = ARGS(tools[i], "--deep");
-        if (opts->pretend) addArg(&args, "--pretend");
-        result = opts->pretend ? run(args) : runRoot(args);
+    if (result == 0) {
+        printPart(opts, ++part, parts, "Source archives");
+        result = runEclean(opts, "eclean-dist");
+    }
+    if (result == 0 && hasPackages) {
+        printPart(opts, ++part, parts, "Binary packages");
+        result = runEclean(opts, "eclean-pkg");
     }
     if (result == 0 && opts->kernels) {
         // Needs root even for a preview; keeps the running kernel
+        printPart(opts, ++part, parts, "Old kernels");
+        if (opts->brief) printf("\n");
         Args args = ARGS("eclean-kernel", "--num", "2");
         if (opts->pretend) addArg(&args, "--pretend");
         result = runRoot(args);
@@ -1885,9 +1986,13 @@ static int archDepends(const Args* names) {
 // Keep three versions of installed packages and none of the others
 static int archClean(const Options* opts) {
     if (opts->pretend) {
+        printPart(opts, 1, 2, "Old versions of packages");
         int result = run(ARGS("paccache", "-d"));
-        return result != 0 ? result : run(ARGS("paccache", "-d", "-u", "-k0"));
+        if (result != 0) return result;
+        printPart(opts, 2, 2, "Packages that are not installed");
+        return run(ARGS("paccache", "-d", "-u", "-k0"));
     }
+    // paccache prints only the totals
     int result = runRoot(ARGS("paccache", "-r"));
     return result != 0 ? result : runRoot(ARGS("paccache", "-r", "-u", "-k0"));
 }

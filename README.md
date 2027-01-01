@@ -153,7 +153,8 @@ protected by Portage and stay in place, even after `purge`.
 
 ### Cleaning
 
-`altpkg clean` shows what it would delete and asks before it does:
+`altpkg clean` shows what it would delete, part by part, and asks once for all of
+it. Then it prints how much each part freed:
 
 - leftover build files in `/var/tmp/portage`, also those of failed builds
 - sources and binary packages that no installed package needs. Binary packages
