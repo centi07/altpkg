@@ -15,7 +15,7 @@
 #include <unistd.h>
 
 // Release tags (v1.2.3) must match this
-#define VERSION "1.5.2"
+#define VERSION "1.6.0"
 
 // Enum for supported distributions
 typedef enum {
