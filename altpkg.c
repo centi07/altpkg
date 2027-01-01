@@ -109,6 +109,17 @@ static Args makeArgs(const char* const* list) {
     return args;
 }
 
+static int containsWord(const char* text, const char* word) {
+    size_t len = strlen(word);
+    while (*text) {
+        text += strspn(text, " \t\n");
+        size_t current = strcspn(text, " \t\n");
+        if (current == len && strncmp(text, word, len) == 0) return 1;
+        text += current;
+    }
+    return 0;
+}
+
 /* ---------- running programs ---------- */
 
 static int isExecutable(const char* path) {
@@ -394,7 +405,9 @@ static int parseOptions(Options* opts, const char* cmd, const char* allowed, con
 typedef struct {
     const char* name;
     const char* installed;  // versions separated by spaces
+    const char* installedFrom;
     const char* available;
+    const char* availableFrom;
     const char* repository;
     const char* homepage;
     const char* description;
@@ -584,7 +597,9 @@ static int printJson(PackageList* list, int result) {
             version += length;
         }
         printf("]");
+        printJsonField("installed_from", package->installedFrom);
         printJsonField("available", package->available);
+        printJsonField("available_from", package->availableFrom);
         printJsonField("repository", package->repository);
         printJsonField("homepage", package->homepage);
         printJsonField("description", package->description);
@@ -836,6 +851,73 @@ static void addEixUpgradable(Args* args) {
     addArg(args, "-u");
 }
 
+// Path of a system file. ALTPKG_ROOT moves them elsewhere for the tests.
+static int systemPath(char* path, size_t size, const char* file) {
+    const char* root = getenv("ALTPKG_ROOT");
+    int length = snprintf(path, size, "%s%s", root ? root : "", file);
+    return length > 0 && (size_t)length < size;
+}
+
+// Portage keeps the checksum of the binary package a package was installed from
+static const char* gentooInstalledFrom(const char* name, const char* versions) {
+    // Of several versions take the last one, which is the newest
+    size_t end = strlen(versions);
+    while (end > 0 && versions[end - 1] == ' ') end--;
+    size_t start = end;
+    while (start > 0 && versions[start - 1] != ' ') start--;
+    if (start == end) return NULL;
+
+    char file[1024], path[4096];
+    struct stat st;
+    snprintf(file, sizeof(file), "/var/db/pkg/%s-%.*s", name, (int)(end - start), versions + start);
+    if (!systemPath(path, sizeof(path) - 16, file) || stat(path, &st) != 0) return NULL;
+    strcat(path, "/BINPKGMD5");
+    return access(path, F_OK) == 0 ? "binary" : "source";
+}
+
+// Add the "category/name-version" of every package in an index of binary packages
+static void readBinaryIndex(PackageList* list, const char* path) {
+    if (access(path, R_OK) != 0) return;
+    int result;
+    char* text = captureFor(list, ARGS("cat", path), &result);
+    for (char* line; (line = nextField(&text, '\n'));) {
+        if (strncmp(line, "CPV: ", 5) == 0) addPackage(list, line + 5);
+    }
+}
+
+// Binary packages emerge can use, sorted. Empty if it is not set up to use them.
+static void gentooBinaries(PackageList* list) {
+    char settings[16384], path[4096];
+    if (capture(ARGS("portageq", "envvar", "FEATURES", "EMERGE_DEFAULT_OPTS", "PKGDIR"), settings,
+                sizeof(settings)) != 0) {
+        return;
+    }
+    char* rest = settings;
+    const char* features = nextField(&rest, '\n');
+    const char* options = nextField(&rest, '\n');
+    const char* pkgdir = nextField(&rest, '\n');
+    static const char* const OPTIONS[] = {"--getbinpkg", "--getbinpkg=y", "--getbinpkgonly", "-g", "-G"};
+    int remote = containsWord(features, "getbinpkg");
+    for (size_t i = 0; options && i < sizeof(OPTIONS) / sizeof(OPTIONS[0]); i++) {
+        remote |= containsWord(options, OPTIONS[i]);
+    }
+    int local = remote || (options && (containsWord(options, "--usepkg") || containsWord(options, "-k") ||
+                                       containsWord(options, "--usepkgonly") || containsWord(options, "-K")));
+    if (remote && systemPath(path, sizeof(path), "/var/cache/edb/binhost") && access(path, R_OK) == 0) {
+        // One index for every host, in directories named after its address
+        int result;
+        char* files = captureFor(list, ARGS("find", path, "-name", "Packages", "-type", "f"), &result);
+        for (char* file; (file = nextField(&files, '\n'));) {
+            if (*file) readBinaryIndex(list, file);
+        }
+    }
+    if (local && pkgdir) {
+        snprintf(path, sizeof(path), "%s/Packages", pkgdir);
+        readBinaryIndex(list, path);
+    }
+    sortPackages(list);
+}
+
 // search, info and list as JSON
 static int gentooJson(CommandId id, const Options* opts) {
     if (requireTool("eix", "app-portage/eix") != 0) return 1;
@@ -864,9 +946,10 @@ static int gentooJson(CommandId id, const Options* opts) {
     addEixFilters(&args, opts);
     addAll(&args, &opts->names);
 
-    PackageList list = {0};
+    PackageList list = {0}, binaries = {0};
     int result;
     char* text = captureFor(&list, args, &result);
+    if (*text) gentooBinaries(&binaries);
     for (char* line; (line = nextField(&text, '\n'));) {
         if (!strchr(line, '\t')) continue;
         Package* package = addPackage(&list, nextField(&line, '\t'));
@@ -876,7 +959,15 @@ static int gentooJson(CommandId id, const Options* opts) {
         char* homepages = nextField(&line, '\t');
         package->homepage = orNull(nextField(&homepages, ' '));
         package->description = orNull(line);
+
+        package->installedFrom = gentooInstalledFrom(package->name, package->installed);
+        if (package->available) {
+            char key[1024];
+            snprintf(key, sizeof(key), "%s-%s", package->name, package->available);
+            package->availableFrom = findPackage(&binaries, key) ? "binary" : "source";
+        }
     }
+    freePackages(&binaries);
     return printJson(&list, checkEix(result));
 }
 
@@ -919,17 +1010,6 @@ static int gentooList(const Options* opts) {
 }
 
 /* ---------- Gentoo overlays ---------- */
-
-static int containsWord(const char* text, const char* word) {
-    size_t len = strlen(word);
-    while (*text) {
-        text += strspn(text, " \t\n");
-        size_t current = strcspn(text, " \t\n");
-        if (current == len && strncmp(text, word, len) == 0) return 1;
-        text += current;
-    }
-    return 0;
-}
 
 // eselect also takes list indexes, but emerge --sync needs real names
 static int checkOverlayNames(const Args* names) {
@@ -977,6 +1057,45 @@ static int overlayDrop(const char* action, const Options* opts) {
     return result != 0 ? result : updated;
 }
 
+// Parse "[1] name * (homepage)". The marks are * for enabled overlays, # for
+// enabled with another address than in the official list, @ for not on that list.
+static int overlayJson(Args args) {
+    char* output;
+    int result = captureAll(args, 1, &output);
+    if (result != 0) {
+        fprintf(stderr, "Error: Cannot read the list of overlays.\n");
+        free(output);
+        return result;
+    }
+    char* text = output;
+    int count = 0;
+    printf("[");
+    for (char* line; (line = nextField(&text, '\n'));) {
+        line += strspn(line, " ");
+        char* rest = line[0] == '[' ? strchr(line, ']') : NULL;
+        if (!rest) continue;
+        rest += 1 + strspn(rest + 1, " ");
+        const char* name = nextField(&rest, ' ');
+        if (!*name) continue;
+        char mark = rest && *rest && *rest != '(' ? *rest : ' ';
+        char* homepage = rest ? strchr(rest, '(') : NULL;
+        if (homepage) {
+            homepage++;
+            char* end = strrchr(homepage, ')');
+            if (end) *end = '\0';
+        }
+        printf("%s\n  {\"name\": ", count++ > 0 ? "," : "");
+        printJsonString(name, strlen(name));
+        printf(", \"enabled\": %s, \"official\": %s", mark == ' ' ? "false" : "true",
+               mark == '@' ? "false" : "true");
+        printJsonField("homepage", orNull(homepage));
+        printf("}");
+    }
+    printf("%s]\n", count > 0 ? "\n" : "");
+    free(output);
+    return 0;
+}
+
 static int gentooOverlay(char** argv) {
     static const struct {
         const char* name;
@@ -984,7 +1103,7 @@ static int gentooOverlay(char** argv) {
         size_t min, max;
         const char* usage;
     } ACTIONS[] = {
-        {"list", "a", 0, 0, "list [-a]"},
+        {"list", "aj", 0, 0, "list [-a] [--json]"},
         {"enable", "", 1, (size_t)-1, "enable <name>..."},
         {"add", "", 3, 3, "add <name> <sync-type> <sync-uri>"},
         {"disable", "f", 1, (size_t)-1, "disable [-f] <name>..."},
@@ -1025,7 +1144,7 @@ static int gentooOverlay(char** argv) {
     } else if (strcmp(action, "list") == 0) {
         Args args = ARGS("eselect", "repository", "list");
         if (!opts.all) addArg(&args, "-i");
-        result = run(args);
+        result = opts.json ? overlayJson(args) : run(args);
     } else if (strcmp(action, "disable") == 0 || strcmp(action, "remove") == 0) {
         result = overlayDrop(action, &opts);
     } else {  // enable, add
@@ -1529,6 +1648,13 @@ static int archJson(CommandId id, const Options* opts) {
             if (found) list.items[i].installed = found->installed;
         }
     }
+    for (size_t i = 0; i < list.count; i++) {
+        // Installed packages that are in no repository most likely come from the AUR
+        Package* package = &list.items[i];
+        int aur = !package->repository || strcmp(package->repository, "aur") == 0;
+        if (package->installed) package->installedFrom = aur ? "aur" : "pacman";
+        if (package->available) package->availableFrom = aur ? "aur" : "pacman";
+    }
     result = printJson(&list, result);
     freePackages(&other);
     freePackages(&updates);
@@ -1602,6 +1728,7 @@ static void printHelp(void) {
         "  depends <package>...   List installed packages that depend on a package\n"
         "  clean                  Delete downloaded packages, sources and build files that\n"
         "                         are no longer needed; shows them and asks first\n"
+        "  distro                 Display the detected family: gentoo, debian or arch\n"
         "  version                Display the version of altpkg\n"
         "  help                   Display this help information\n"
         "\n"
@@ -1613,7 +1740,8 @@ static void printHelp(void) {
         "  -d, --description      Search descriptions too, always on for Debian and Arch (search)\n"
         "  -e, --exact            Match the exact name (search)\n"
         "  -u, --upgradable       Only packages with a newer version (list)\n"
-        "  -j, --json             Print JSON for other programs (search, info, list)\n"
+        "  -j, --json             Print JSON for other programs (search, info, list,\n"
+        "                         overlay list)\n"
         "  --                     Pass everything after it to the package manager\n"
         "\n"
         "Gentoo only:\n"
@@ -1729,6 +1857,11 @@ int main(int argc, char* argv[]) {
     if (distro == DISTRO_UNKNOWN) {
         fprintf(stderr, "Error: Unsupported Linux distribution.\n");
         return 1;
+    }
+
+    if (strcmp(cmd, "distro") == 0) {
+        printf("%s\n", distro == DISTRO_GENTOO ? "gentoo" : distro == DISTRO_DEBIAN ? "debian" : "arch");
+        return 0;
     }
 
     if (strcmp(cmd, "overlay") == 0) {

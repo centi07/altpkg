@@ -26,6 +26,10 @@ case "$name $*" in
     "pacman -Q "?*) exit 1 ;;
     "dpkg -S /bin/ls") [ -n "$MERGED" ] && exit 1 ;;
     "apt-cache search "*nope*) exit 0 ;;
+    "portageq envvar FEATURES EMERGE_DEFAULT_OPTS PKGDIR") printf '%s\n' "${FEATURES_VAR-x getbinpkg}" "$OPTS_VAR" /nonexistent; exit 0 ;;
+    "eselect repository list"*) [ -z "$JSON" ] || {
+        printf 'Available repositories:\n  [1]   one * (https://one.org/a_(b))\n  [27]  two (https://two.org)\n'
+        printf '  [155] mine @\n  [156] moved # (https://m.org)\n'; } ;;
     "portageq envvar PORTAGE_TMPDIR") echo "${TMPDIR_VAR-$FAKE}"; exit 0 ;;
     "portageq envvar PKGDIR") echo "$FAKE/binpkgs"; exit 0 ;;
     "pgrep "*) exit "${PGREP:-1}" ;;
@@ -34,9 +38,10 @@ esac
 line=$name
 for arg in "$@"; do line="$line [$arg]"; done
 # altpkg probes some queries with stderr on /dev/null; log only the visible run
-[ /dev/stderr -ef /dev/null ] || printf '%s\n' "$ROOT$line" >> "$log"
+[ /dev/stderr -ef /dev/null ] || [ "$name$JSON" = find1 ] || printf '%s\n' "$ROOT$line" >> "$log"
 if [ -n "$JSON" ] && [ "$name" != "$FAIL" ]; then
     case "$name $*" in
+        "find "*) echo "$ALTPKG_ROOT/var/cache/edb/binhost/e.org/x/Packages" ;;
         eix\ *)
             printf 'a/b\t1 2 \t2\tgentoo\thttps://a https://b\tSay "hi" \\ \303\263 \377\n'
             printf 'a/c\t\t\t\t\t\n' ;;
@@ -89,6 +94,11 @@ cat > "$work/bin/sudo" <<'STUB'
 ROOT="root:" exec "$@"
 STUB
 chmod +x "$work/stub" "$work/bin/sudo"
+ln -s "$(command -v cat)" "$work/bin/cat"
+mkdir -p "$work/root/var/db/pkg/a/b-2" "$work/root/var/db/pkg/a/b-1" "$work/root/var/cache/edb/binhost/e.org/x"
+touch "$work/root/var/db/pkg/a/b-2/BINPKGMD5"
+printf 'ARCH: amd64\n\nCPV: a/b-2\nUSE: x\n\nCPV: a/d-1\n' > "$work/root/var/cache/edb/binhost/e.org/x/Packages"
+export ALTPKG_ROOT="$work/root"
 for tool in emerge eix eix-update equery eselect portageq apt apt-cache dpkg pacman pactree \
     dpkg-query apt-get paccache pgrep du find eclean-dist eclean-pkg eclean-kernel; do
     cp "$work/stub" "$work/bin/$tool"
@@ -205,9 +215,16 @@ format='<category>/<name>\t<installedversions:ALTPKG_INSTALLED>\t<bestversion:AL
 eix="eix [--nocolor] [--pure-packages] [--format] [$format]"
 export JSON=1
 expect 0 "$eix [-I] [-e] [a]" search -ie --json a
-prints '  {"name": "a/b", "installed": ["1", "2"], "available": "2", "repository": "gentoo", "homepage": "https://a", "description": "Say \"hi\" \\ ó \ufffd"},
-  {"name": "a/c", "installed": [], "available": null, "repository": null, "homepage": null, "description": null}'
+prints '  {"name": "a/b", "installed": ["1", "2"], "installed_from": "binary", "available": "2", "available_from": "binary", "repository": "gentoo", "homepage": "https://a", "description": "Say \"hi\" \\ ó \ufffd"},
+  {"name": "a/c", "installed": [], "installed_from": null, "available": null, "available_from": null, "repository": null, "homepage": null, "description": null}'
 expect 0 "$eix [-I]" list -j
+FEATURES_VAR= expect 0 "$eix [-e] [a]" info -j a
+says '"installed_from": "binary", "available": "2", "available_from": "source"'
+FEATURES_VAR= OPTS_VAR="--jobs=4 -g" expect 0 "$eix [-e] [a]" info -j a
+says '"available_from": "binary"'
+rm "$work/root/var/db/pkg/a/b-2/BINPKGMD5"
+expect 0 "$eix [-e] [a]" info -j a
+says '"installed_from": "source"'
 expect 0 "$eix [-e] [a]" info -j a
 FAIL=eix expect 1 "$eix [a]" search -j a
 upgradable=$(printf '%s' "$format" | sed 's/<bestversion:ALTPKG_VERSION>/<bestslotupgradeversions:ALTPKG_UPGRADE>/')
@@ -229,6 +246,15 @@ restore
 # overlays
 expect 0 "eselect [repository] [list] [-i]" overlay
 expect 0 "eselect [repository] [list]" overlay list -a
+JSON=1 expect 0 "" overlay list --json -a
+prints '  {"name": "one", "enabled": true, "official": true, "homepage": "https://one.org/a_(b)"},
+  {"name": "two", "enabled": false, "official": true, "homepage": "https://two.org"},
+  {"name": "mine", "enabled": true, "official": false, "homepage": null},
+  {"name": "moved", "enabled": true, "official": true, "homepage": "https://m.org"}'
+FAIL=eselect expect 1 "" overlay list -j
+says "Cannot read the list of overlays"
+expect 0 "" distro
+says "gentoo"
 expect 0 "${R}eselect [repository] [enable] [x] [y]$nl${R}emerge [--sync] [x] [y]$sync_done" overlay enable x y
 expect 0 "${R}eselect [repository] [add] [x] [git] [https://e.org/x]$nl${R}emerge [--sync] [x]$sync_done" \
     overlay add x git https://e.org/x
@@ -347,22 +373,22 @@ export JSON=1
 query='dpkg-query [-W] [-f] [${db:Status-Status}\t${Package}\t${Version}\t${Homepage}\t${binary:Summary}\n]'
 show="apt-cache [show] [--no-all-versions]"
 ab='"homepage": "https://ab", "description":'
-zz='  {"name": "zz", "installed": [], "available": "9", "repository": null, "homepage": null, "description": "Long zz"}'
+zz='  {"name": "zz", "installed": [], "installed_from": null, "available": "9", "available_from": null, "repository": null, "homepage": null, "description": "Long zz"}'
 expect 0 "apt-cache [search] [a]$nl$show [zz] [ab]$nl$query" search -j a
 prints "$zz,
-  {\"name\": \"ab\", \"installed\": [\"1.0\"], \"available\": \"1.1\", \"repository\": null, $ab \"Long ab\"}"
+  {\"name\": \"ab\", \"installed\": [\"1.0\"], \"installed_from\": null, \"available\": \"1.1\", \"available_from\": null, \"repository\": null, $ab \"Long ab\"}"
 expect 0 "apt-cache [search] [--names-only] [^a\+\$]$nl$show [zz] [ab]$nl$query" search -je a+
 expect 0 "$query$nl$show [ab] [local]" list -j
-prints "  {\"name\": \"ab\", \"installed\": [\"1.0\"], \"available\": \"1.1\", \"repository\": null, $ab \"Short ab\"},
-  {\"name\": \"local\", \"installed\": [\"3\"], \"available\": null, \"repository\": null, \"homepage\": null, \"description\": \"Not in apt\"}"
+prints "  {\"name\": \"ab\", \"installed\": [\"1.0\"], \"installed_from\": null, \"available\": \"1.1\", \"available_from\": null, \"repository\": null, $ab \"Short ab\"},
+  {\"name\": \"local\", \"installed\": [\"3\"], \"installed_from\": null, \"available\": null, \"available_from\": null, \"repository\": null, \"homepage\": null, \"description\": \"Not in apt\"}"
 expect 0 "$query$nl$show [ab] [local]" list -j --upgradable
-prints "  {\"name\": \"ab\", \"installed\": [\"1.0\"], \"available\": \"1.1\", \"repository\": null, $ab \"Short ab\"}"
+prints "  {\"name\": \"ab\", \"installed\": [\"1.0\"], \"installed_from\": null, \"available\": \"1.1\", \"available_from\": null, \"repository\": null, $ab \"Short ab\"}"
 expect 0 "$query [*a*]$nl$show [ab] [local]" search -ij a
 expect 0 "$show [ab]$nl$query" info -j ab
 expect 0 "apt-cache [search] [many]${nl}apt-cache [dumpavail]$nl$show [local]$nl$query" search -j many
-says '"name": "zz", "installed": [], "available": "9"'
-says '"name": "p199", "installed": [], "available": "199"'
-says '"name": "local", "installed": ["3"], "available": "3"'
+says '"name": "zz", "installed": [], "installed_from": null, "available": "9", "available_from": null'
+says '"name": "p199", "installed": [], "installed_from": null, "available": "199", "available_from": null'
+says '"name": "local", "installed": ["3"], "installed_from": null, "available": "3", "available_from": null'
 count=$((count + 1))
 [ "$(grep -c '"name"' "$work/out")" = 202 ] || { echo "FAIL: not 202 packages"; failed=$((failed + 1)); }
 expect 1 "" search -ijd a
@@ -406,8 +432,8 @@ expect 1 "" depends a
 says "altpkg install pacman-contrib"
 restore
 export JSON=1
-ab='  {"name": "ab", "installed": ["1-1"], "available": "2-1", "repository": "core", "homepage": null, "description": "The ab"}'
-zz='  {"name": "zz", "installed": [], "available": "9-1", "repository": "extra", "homepage": null, "description": "The zz"}'
+ab='  {"name": "ab", "installed": ["1-1"], "installed_from": "pacman", "available": "2-1", "available_from": "pacman", "repository": "core", "homepage": null, "description": "The ab"}'
+zz='  {"name": "zz", "installed": [], "installed_from": null, "available": "9-1", "available_from": "pacman", "repository": "extra", "homepage": null, "description": "The zz"}'
 expect 0 "pacman [-Ss] [--color] [never] [a]${nl}pacman [-Q]" search -j a
 prints "$ab,$nl$zz"
 expect 0 "pacman [-Ss] [--color] [never] [^zz\$]${nl}pacman [-Q]" search -je zz
@@ -416,15 +442,15 @@ expect 0 "pacman [-Qs] [--color] [never] [a]${nl}pacman [-Qi] [--color] [never] 
     search -ij a
 says '"repository": "core", "homepage": "https://ab"'
 expect 0 "pacman [-Qi] [--color] [never]${nl}pacman [-Sl]" list -j
-prints '  {"name": "ab", "installed": ["1-1"], "available": "2-1", "repository": "core", "homepage": "https://ab", "description": "The ab"},
-  {"name": "local", "installed": ["3-1"], "available": null, "repository": null, "homepage": null, "description": null}'
+prints '  {"name": "ab", "installed": ["1-1"], "installed_from": "pacman", "available": "2-1", "available_from": "pacman", "repository": "core", "homepage": "https://ab", "description": "The ab"},
+  {"name": "local", "installed": ["3-1"], "installed_from": "aur", "available": null, "available_from": null, "repository": null, "homepage": null, "description": null}'
 expect 0 "pacman [-Qu] [--color] [never]${nl}pacman [-Qi] [--color] [never] [ab] [local]${nl}pacman [-Sl]" list -ju
-prints '  {"name": "ab", "installed": ["1-1"], "available": "2-1", "repository": "core", "homepage": "https://ab", "description": "The ab"},
-  {"name": "local", "installed": ["3-1"], "available": "4-1", "repository": null, "homepage": null, "description": null}'
+prints '  {"name": "ab", "installed": ["1-1"], "installed_from": "pacman", "available": "2-1", "available_from": "pacman", "repository": "core", "homepage": "https://ab", "description": "The ab"},
+  {"name": "local", "installed": ["3-1"], "installed_from": "aur", "available": "4-1", "available_from": "aur", "repository": null, "homepage": null, "description": null}'
 NOTHING=1 expect 1 "pacman [-Qu] [--color] [never]" list -ju
 says "[]"
 expect 0 "pacman [-Si] [--color] [never] [zz]${nl}pacman [-Q]" info -j zz
-prints '  {"name": "zz", "installed": [], "available": "9-1", "repository": "extra", "homepage": "https://zz", "description": "The long zz"}'
+prints '  {"name": "zz", "installed": [], "installed_from": null, "available": "9-1", "available_from": "pacman", "repository": "extra", "homepage": "https://zz", "description": "The long zz"}'
 expect 0 "pacman [-Qi] [--color] [never] [aur]${nl}pacman [-Sl]" info -j aur
 unset JSON
 cp "$work/stub" "$work/bin/yay"

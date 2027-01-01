@@ -187,19 +187,35 @@ every distribution: an array of packages, also for `info`.
 
 ```json
 [
-  {"name": "app-misc/jq", "installed": ["1.8.1"], "available": "1.8.2", "repository": "gentoo", "homepage": "https://jqlang.github.io/jq/", "description": "A lightweight and flexible command-line JSON processor"}
+  {"name": "app-misc/jq", "installed": ["1.8.1"], "installed_from": "source", "available": "1.8.2", "available_from": "binary", "repository": "gentoo", "homepage": "https://jqlang.github.io/jq/", "description": "A lightweight and flexible command-line JSON processor"}
 ]
 ```
 
 - `installed` is empty if the package is not installed. Gentoo can have several
   versions at once.
 - `available` is the best version you can install now.
+- `installed_from` and `available_from` tell where a version comes from: `binary`
+  or `source` on Gentoo, `pacman` or `aur` on Arch, `null` on Debian. On Gentoo
+  `emerge` may still build a `binary` version, for example if the USE flags do not
+  match. On Arch `aur` is also used for installed packages from any other place.
 - Everything except `name` and `installed` is `null` if unknown. Debian never
   has a `repository`, and on Arch `search` has a `homepage` only with `-i`.
 - Without matches you get `[]` and a non-zero exit code. Errors go to stderr.
 - With `list --upgradable`, `available` is the newer version. `upgrade` may still
   skip it, for example if another package needs the old one.
 - Gentoo needs `app-portage/eix` for this, and for `--upgradable`.
+
+`altpkg overlay list --json` prints overlays (`-a`: all available):
+
+```json
+[
+  {"name": "guru", "enabled": true, "official": true, "homepage": "https://wiki.gentoo.org/wiki/Project:GURU"}
+]
+```
+
+`disable` and `remove` need `-f` if `official` is `false`.
+
+`altpkg distro` prints `gentoo`, `debian` or `arch`.
 
 The distribution is read from `/etc/os-release`. Set `ALTPKG_DISTRO` to
 `gentoo`, `debian` or `arch` to override it.

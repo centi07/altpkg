@@ -84,6 +84,13 @@ json 'any(.[]; .name == "jq" and .installed[0] != null and .available == .instal
 json 'length == 1 and .[0].name == "jq"' search -e jq
 json 'length == 1 and .[0].installed == [] and .[0].available != null and .[0].description != null' info nano
 json 'length > 5000' search .
+if command -v pacman > /dev/null; then
+    json '.[0].installed_from == "pacman" and .[0].available_from == "pacman"' info jq
+    check 0 "arch" distro
+else
+    json '.[0].installed_from == null and .[0].available_from == null' info jq
+    check 0 "debian" distro
+fi
 check 1 "[]" search --json zzznope
 check 0 "/usr/bin/jq" files jq
 check 0 "jq" owner /usr/bin/jq
