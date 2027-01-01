@@ -570,14 +570,18 @@ same() {  # <wanted content>
     cat "$keywords/packages"
 }
 expect 0 "" testing apply games-fps/x
-same "## games-fps/x${nl}games-fps/x ~amd64"
+same "## games-fps${nl}games-fps/x ~amd64"
 expect 0 "" testing apply games-rpg/y::guru games-fps/x
-same "## games-fps/x${nl}games-fps/x ~amd64$nl${nl}## games-rpg/y:guru${nl}games-rpg/y ~amd64"
+same "## games-fps${nl}games-fps/x ~amd64$nl${nl}## games-rpg${nl}games-rpg/y ~amd64"
 mine="# mine$nl${nl}## my games$nl*/*::x ~amd64${nl}a/one   ~amd64 # why${nl}a/two${nl}a/three **$nl${nl}## dev-x  ${nl}dev-x/a ~amd64${nl}## next"
 printf '%s' "$mine" > "$keywords/packages"  # without a newline at the end
 chmod 640 "$keywords/packages"
 expect 0 "" testing apply a/one a/two a/three dev-x/b
-same "$mine$nl$nl## a/three${nl}a/three ~amd64$nl$nl## dev-x/b${nl}dev-x/b ~amd64"
+same "$(printf '%s' "$mine" | sed 's|^## dev-x.*|## a\
+a/three ~amd64\
+\
+&|; s|^dev-x/a.*|&\
+dev-x/b ~amd64|')"
 count=$((count + 1))
 [ "$(stat -c %a "$keywords/packages")$(ls -A "$keywords")" = 640packages ] || { failed=$((failed + 1)); echo "FAIL: mode or files"; }
 ARCH_VAR=arm64 expect 0 "" testing apply dev-x/a
@@ -596,7 +600,7 @@ rm -r "$keywords"
 echo "a/b ~amd64" > "$keywords"
 expect 0 "" testing apply c/d
 count=$((count + 1))
-printf 'a/b ~amd64\n\n## c/d\nc/d ~amd64\n' | cmp - "$keywords" || failed=$((failed + 1))
+printf 'a/b ~amd64\n\n## c\nc/d ~amd64\n' | cmp - "$keywords" || failed=$((failed + 1))
 rm "$keywords"
 pretend="emerge [--pretend] [--color=n] [--nospinner] [--autounmask=y] [--autounmask-write=n] [--oneshot]"
 needs="[ebuild  N    ~] a/b-1.2-r3
@@ -620,7 +624,7 @@ says "Nothing was changed."
 count=$((count + 1))
 [ -e "$keywords" ] && { failed=$((failed + 1)); echo "FAIL: changed without asking"; }
 NEEDS=$needs expect 0 "" testing -y b
-same "## a/b${nl}a/b ~amd64$nl$nl## dev-c/lib-2d:guru${nl}dev-c/lib-2d ~amd64"
+same "## a${nl}a/b ~amd64$nl$nl## dev-c${nl}dev-c/lib-2d ~amd64"
 for what in USE mask license; do
     NEEDS="$needs$nl${nl}The following $what changes are necessary to proceed:$nl>=x/y-1 abi_x86_32" expect 1 "" testing -j b
     says "abi_x86_32"
@@ -717,9 +721,9 @@ same_use() {  # <wanted content>
 }
 rm -rf "$keywords" "$useflags"
 expect 0 "" use apply a/b::guru x -y A_b+c c/d abi_x86_32
-same_use "## a/b:guru${nl}a/b x -y A_b+c$nl${nl}## c/d${nl}c/d abi_x86_32"
+same_use "## a${nl}a/b x -y A_b+c$nl${nl}## c${nl}c/d abi_x86_32"
 expect 0 "" use apply a/b::guru y c/d abi_x86_32
-same_use "## a/b:guru${nl}a/b x A_b+c y$nl${nl}## c/d${nl}c/d abi_x86_32"
+same_use "## a${nl}a/b x A_b+c y$nl${nl}## c${nl}c/d abi_x86_32"
 mine="## grub_platforms
 a/grub -branding GRUB_PLATFORMS: -* efi-64
 ## all
@@ -748,9 +752,37 @@ expect 1 "" use remove a/one a/three
 expect 1 "" use apply --remove a/one --testing a/one
 count=$((count + 1))
 cmp "$work/before" "$useflags/packages" || failed=$((failed + 1))  # all or nothing
+# in the order of the categories and names, with the comments above them
+printf '%s\n' "## b-c" "# for m" "b-c/m x" "" "# about d" "## d" "d/libB x" "# end" "" "## z" "z/z x" > "$useflags/packages"
+expect 0 "" use apply b-c/a x b-c/n x b/x x d/libc x d/liba x dd/x x zz/x x
+same_use "## b
+b/x x
+
+## b-c
+b-c/a x
+# for m
+b-c/m x
+b-c/n x
+
+# about d
+## d
+d/liba x
+d/libB x
+# end
+d/libc x
+
+## dd
+dd/x x
+
+## z
+z/z x
+
+## zz
+zz/x x"
+cp "$work/before" "$useflags/packages"
 # both files at once
 expect 0 "" use apply --testing n/new::guru --use n/new::guru x
-same "## n/new:guru${nl}n/new ~amd64"
+same "## n${nl}n/new ~amd64"
 expect 0 "" use apply --remove --use a/two '>=a/two-1' --testing n/new
 says_not "Error"
 count=$((count + 1))
@@ -762,7 +794,7 @@ a/grub themes
 */* x
 a/one -foo # why
 
-## n/new:guru
+## n
 n/new x"
 mkdir -p "$work/root/var/db/pkg/a/one-1"
 expect 0 "" use list --json
@@ -815,8 +847,8 @@ NEEDS=$needs expect 0 "" use -y b c/d
 says "Install with: altpkg install b c/d"
 rm -r "$useflags" "$keywords"
 NEEDS=$needs expect 0 "" use -y b
-same "## a/b:guru${nl}a/b ~amd64"
-same_use "## a/use:guru${nl}a/use x -y z"
+same "## a${nl}a/b ~amd64"
+same_use "## a${nl}a/use x -y z"
 for problem in "  The following REQUIRED_USE flag constraints are unsatisfied:" 'emerge: there are no ebuilds to satisfy "x/y".' \
     "section of the Gentoo Linux x86 Handbook (architecture is irrelevant):"; do
     PROBLEM=$problem NEEDS=$needs expect 1 "" use -y b

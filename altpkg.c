@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -2137,29 +2138,63 @@ static int acceptsKeyword(const char* line, const char* package, const char* key
     return isBlank(text) || containsWord(text, keyword);
 }
 
-// Add a line below the heading "## category/name:repository", or both at the end.
-// Everything else stays as it is.
-static void addEntry(Args* lines, const char* package, const char* repository, char* line) {
-    char* heading = makeText("## %s%s%s", package, repository ? ":" : "", repository ? repository : "");
-    size_t length = strlen(heading), i = 0;
-    while (i < lines->count && (strncmp(lines->items[i], heading, length) != 0 || !isBlank(lines->items[i] + length))) i++;
-    if (i < lines->count) {
-        free(heading);
-        i++;
-        while (i < lines->count && !isBlank(lines->items[i]) && strncmp(lines->items[i], "##", 2) != 0) i++;
-        insertLine(lines, i, line);
-        return;
-    }
-    if (lines->count > 0 && !isBlank(lines->items[lines->count - 1])) addArg(lines, strdup(""));
-    addArg(lines, heading);
-    addArg(lines, line);
+// The category in a heading like "## category", or NULL
+static const char* headingCategory(const char* line) {
+    if (strncmp(line, "## ", 3) != 0) return NULL;
+    line += 3;
+    size_t length = strspn(line, "abcdefghijklmnopqrstuvwxyz0123456789+_-");
+    return length > 0 && isBlank(line + length) ? line : NULL;
 }
 
-static int addKeyword(Args* lines, const char* package, const char* repository, const char* keyword) {
+// Add a line for the package below the heading "## category", in the order of the names.
+// Everything else stays as it is.
+static void addEntry(Args* lines, const char* package, char* line) {
+    const int length = (int)strcspn(package, "/");
+    size_t i = 0, place = lines->count;
+    for (; i < lines->count; i++) {
+        const char* category = headingCategory(lines->items[i]);
+        if (!category) continue;
+        int order = strncmp(category, package, (size_t)length);
+        if (order == 0 && isBlank(category + length)) break;
+        // Not between a heading and a comment above it
+        if (order >= 0 && place == lines->count && (i == 0 || isBlank(lines->items[i - 1]))) place = i;
+    }
+    if (i == lines->count) {
+        char* heading = makeText("## %.*s", length, package);
+        if (place < lines->count) {
+            insertLine(lines, place, heading);
+            insertLine(lines, place + 1, line);
+            insertLine(lines, place + 2, makeText(""));
+            return;
+        }
+        if (lines->count > 0 && !isBlank(lines->items[lines->count - 1])) addArg(lines, strdup(""));
+        addArg(lines, heading);
+        addArg(lines, line);
+        return;
+    }
+    size_t comment = ++i;  // start of the comments above the line
+    for (; i < lines->count && !isBlank(lines->items[i]) && strncmp(lines->items[i], "##", 2) != 0; i++) {
+        const char* text = lines->items[i] + strspn(lines->items[i], " \t");
+        if (*text == '#') continue;
+        text += strspn(text, "<>=~");
+        size_t size = strcspn(text, " \t:");
+        char* name = makeText("%.*s", (int)size, text);
+        const int after = strcasecmp(name, package) > 0;
+        free(name);
+        if (after) {
+            i = comment;
+            break;
+        }
+        comment = i + 1;
+    }
+    insertLine(lines, i, line);
+}
+
+static int addKeyword(Args* lines, const char* package, const char* keyword) {
     for (size_t i = 0; i < lines->count; i++) {
         if (acceptsKeyword(lines->items[i], package, keyword)) return 0;
     }
-    addEntry(lines, package, repository, makeText("%s %s", package, keyword));
+    addEntry(lines, package, makeText("%s %s", package, keyword));
     return 1;
 }
 
@@ -2175,7 +2210,7 @@ static int mentionsFlag(const Args* flags, const char* word, size_t length) {
 
 // Set these flags for the package. The last line for it wins in Portage, so they go
 // there and replace their opposite. The other flags stay.
-static int addUseFlags(Args* lines, const char* package, const char* repository, const Args* flags) {
+static int addUseFlags(Args* lines, const char* package, const Args* flags) {
     size_t last = lines->count;
     for (size_t i = 0; i < lines->count; i++) {
         if (entryOf(lines->items[i], package)) last = i;
@@ -2187,7 +2222,7 @@ static int addUseFlags(Args* lines, const char* package, const char* repository,
         wanted = longer;
     }
     if (last == lines->count) {
-        addEntry(lines, package, repository, makeText("%s%s", package, wanted));
+        addEntry(lines, package, makeText("%s%s", package, wanted));
         free(wanted);
         return 1;
     }
@@ -2249,8 +2284,8 @@ static int atomName(const char* atom, char* name, size_t size) {
     return isPackageName(name);
 }
 
-// Whether the line is a heading for the atom: "## category/name", also with
-// ":repository", or "## category" from older versions
+// Whether the line is a heading for the atom: "## category", or "## category/name" with or
+// without ":repository" from older versions
 static int isHeadingOf(const char* line, const char* atom) {
     char name[512];
     if (strncmp(line, "## ", 3) != 0 || !atomName(atom, name, sizeof(name))) return 0;
@@ -2363,7 +2398,8 @@ static int testingKeyword(char* keyword, size_t size) {
 // testing apply, use apply: run as root, also for altpkg-gui through pkexec. They never
 // call sudo.
 //   [--remove] [--testing] category/name[::repository]... [--use] category/name[::repository] flag...
-// --testing and --use select the file for what follows. Either everything is done or nothing.
+// The repository is accepted for altpkg-gui, but not written. --testing and --use select the
+// file for what follows. Either everything is done or nothing.
 static int applyEntries(PackageFile file, char** argv) {
     OpenFile files[PACKAGE_FILES];
     int result = openPackageFile(FILE_KEYWORDS, &files[FILE_KEYWORDS]);
@@ -2401,10 +2437,10 @@ static int applyEntries(PackageFile file, char** argv) {
                 fprintf(stderr, "Error: No USE flags for '%s'.\n", name);
                 result = 1;
             } else if (file == FILE_USE) {
-                files[file].changed |= addUseFlags(&files[file].lines, name, repository, &flags);
+                files[file].changed |= addUseFlags(&files[file].lines, name, &flags);
             } else {
                 if (!*keyword) result = testingKeyword(keyword, sizeof(keyword));
-                if (result == 0) files[file].changed |= addKeyword(&files[file].lines, name, repository, keyword);
+                if (result == 0) files[file].changed |= addKeyword(&files[file].lines, name, keyword);
             }
             freeArgs(&flags);
             free(name);

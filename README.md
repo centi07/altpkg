@@ -214,11 +214,11 @@ altpkg overlay add my-overlay git https://example.org/my-overlay.git
 
 `testing <package>...` accepts versions of the testing branch (like `~amd64`) for
 packages that have no stable version, and for everything they need. It shows the list,
-asks, and adds it to `/etc/portage/package.accept_keywords/packages`, without versions.
-The heading has the package and its repository or overlay:
+asks, and adds it to `/etc/portage/package.accept_keywords/packages`, without versions,
+sorted by category:
 
 ```
-## games-action/abuse:gentoo
+## games-action
 games-action/abuse ~amd64
 ```
 
@@ -239,7 +239,7 @@ them together with the installed packages that would be installed again, asks, a
 them in `/etc/portage/package.use/packages`:
 
 ```
-## net-libs/gnutls:gentoo
+## net-libs
 net-libs/gnutls pkcs11 tools
 ```
 
