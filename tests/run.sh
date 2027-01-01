@@ -49,6 +49,20 @@ case "$name $*" in
     "emerge --pretend --verbose --color=n --nospinner --autounmask=y --autounmask-write=n --autounmask-backtrack=y --oneshot "*)
         printf '%s\n' "${EMERGE_DEFAULT_OPTS-unset}" > "$log.opts"
         printf '%s\n' "$NEEDS"; [ -z "$EMERGE_FAILS" ]; exit $? ;;
+    "emerge --pretend --verbose --color=n --nospinner --oneshot "*)  # the trial
+        trial=$PORTAGE_CONFIGROOT/etc/portage
+        printf '%s\n' "${EMERGE_DEFAULT_OPTS-unset}" > "$log.opts"
+        for file in "$trial"/* "$trial"/package.use/*; do echo "${file#"$trial"/}"; done > "$log.trial"
+        cat "$trial/package.use/zzzz-altpkg" >> "$log.trial"
+        if [ -n "$HINT" ]; then
+            case $(cat "$trial/package.use/zzzz-altpkg") in
+                *" $HINT"*) ;;
+                *) printf '%s\n' 'emerge: there are no ebuilds built with USE flags to satisfy "h/int[x]".' \
+                    "- h/int-1.2::gentoo (Change USE: +$HINT)" "- h/other-1::gentoo (Change USE: -no)"; exit 1 ;;
+            esac
+        fi
+        [ -z "$PROBLEM" ] || { printf '%s\n' "$PROBLEM"; exit 1; }
+        printf '%s\n' "${MERGES-$NEEDS}"; exit 0 ;;
     "portageq envvar CONFIG_PROTECT") printf '%s\n' "${PROTECT-/etc /usr/share/nope}"; exit 0 ;;
     "find "*._cfg*) exec "$(PATH=/usr/bin:/bin command -v find)" "$@" ;;
     "pacdiff --output") printf '/etc/b.conf.pacnew\n/etc/a.pacsave\n'; exit 0 ;;
@@ -131,6 +145,8 @@ mkdir -p "$work/root/var/db/pkg/a/b-2" "$work/root/var/db/pkg/a/b-1" "$work/root
 touch "$work/root/var/db/pkg/a/b-2/BINPKGMD5"
 printf 'ARCH: amd64\n\nCPV: a/b-2\nUSE: x\n\nCPV: a/d-1\n' > "$work/root/var/cache/edb/binhost/e.org/x/Packages"
 export ALTPKG_ROOT="$work/root"
+export TMPDIR="$work/tmp"
+mkdir "$TMPDIR"
 export XDG_CACHE_HOME=/nonexistent  # nothing is kept, except in the tests of that
 for tool in emerge eix eix-update equery eselect portageq apt apt-cache dpkg pacman pactree \
     dpkg-query apt-get paccache pgrep du find eclean-dist eclean-pkg eclean-kernel \
@@ -592,6 +608,8 @@ ${nl}The following keyword changes are necessary to proceed:
 =dev-c/lib-2d-1.0_p1:0::guru ~amd64
 =a/b-2 ~amd64"
 export EMERGE_FAILS=1  # as emerge does
+export MERGES="[ebuild  N    ~] dev-c/lib-2d-1.0_p1:0::guru
+[ebuild  N    ~] a/b-1.2-r3"
 NEEDS=$needs expect 0 "" testing -j b
 prints '  {"name": "a/b", "version": "1.2-r3", "keyword": "~amd64"},
   {"name": "dev-c/lib-2d", "version": "1.0_p1", "keyword": "~amd64"}'
@@ -602,10 +620,10 @@ says "Nothing was changed."
 count=$((count + 1))
 [ -e "$keywords" ] && { failed=$((failed + 1)); echo "FAIL: changed without asking"; }
 NEEDS=$needs expect 0 "" testing -y b
-same "## a/b${nl}a/b ~amd64$nl$nl## dev-c/lib-2d${nl}dev-c/lib-2d ~amd64"
+same "## a/b${nl}a/b ~amd64$nl$nl## dev-c/lib-2d:guru${nl}dev-c/lib-2d ~amd64"
 for what in USE mask license; do
     NEEDS="$needs$nl${nl}The following $what changes are necessary to proceed:$nl>=x/y-1 abi_x86_32" expect 1 "" testing -j b
-    says ">=x/y-1 abi_x86_32"
+    says "abi_x86_32"
     says "Nothing was changed"
 done
 NEEDS="${needs%amd64}amd64$nl=x/live-9999 **" expect 1 "" testing -y b
@@ -760,6 +778,7 @@ same_use "## grub_platforms
 */* x
 a/one -foo # why"
 # what emerge asks for
+unset MERGES
 rm -r "$useflags" "$keywords"
 needs="[binary   R    ] a/lib-1.2-r3-4:0/1::gentoo  USE=\"x*\"
 [ebuild   R    ] a/use-2_p1:3::guru  USE=\"x* -y*\"
@@ -797,7 +816,7 @@ same "## a/b:guru${nl}a/b ~amd64"
 same_use "## a/use:guru${nl}a/use x -y z"
 for problem in "  The following REQUIRED_USE flag constraints are unsatisfied:" 'emerge: there are no ebuilds to satisfy "x/y".' \
     "section of the Gentoo Linux x86 Handbook (architecture is irrelevant):"; do
-    NEEDS="$needs$nl$nl$problem" expect 1 "" use -y b
+    PROBLEM=$problem NEEDS=$needs expect 1 "" use -y b
     says "emerge cannot install this"
 done
 NEEDS="$needs$nl${nl}The following license changes are necessary to proceed:$nl>=x/y-1 z" expect 1 "" use -y b
@@ -805,6 +824,38 @@ says ">=x/y-1 z"
 unset EMERGE_FAILS
 NEEDS="[ebuild   R    ] a/b-1" expect 0 "" use b
 says "Nothing to add"
+# the trial has the real configuration, the changes and the usual options
+mkdir -p "$work/root/etc/portage/repos.conf"
+echo "mine/x y" > "$useflags/mine"
+export EMERGE_FAILS=1
+MERGES="$needs$nl[binary  N     ] h/int-1.2-7::gentoo" HINT=flag NEEDS=$needs OPTS_VAR="--binpkg-respect-use=y" EMERGE_DEFAULT_OPTS="-v --binpkg-respect-use=y" \
+    expect 0 "" use -p b
+says "h/int flag"
+says_not "h/other"
+count=$((count + 1))
+[ "$(cat "$log.opts")" = "-v --binpkg-respect-use=y" ] || { failed=$((failed + 1)); echo "FAIL: options of the trial"; }
+count=$((count + 1))
+[ "$(cat "$log.trial")" = "gnupg
+make.conf
+package.accept_keywords
+package.use
+repos.conf
+package.use/mine
+package.use/packages
+package.use/zzzz-altpkg
+a/use x -y z
+h/int flag" ] || { failed=$((failed + 1)); echo "FAIL: trial"; cat "$log.trial"; }
+# what only building needs is left out
+MERGES="[ebuild  N    ~] a/b-1.2-r3::guru" NEEDS=$needs expect 0 "" use -j b
+says_not "a/use"
+# emerge can be right only in the trial
+HINT=flag NEEDS='emerge: no' OPTS_VAR="--binpkg-respect-use=y" MERGES="[binary  N     ] h/int-1.2-7::gentoo" expect 0 "" use -j b
+says '"name": "h/int", "version": "1.2", "repository": "gentoo", "keyword": null, "use": "flag"'
+HINT="*" NEEDS=$needs expect 1 "" use -j b
+says "emerge cannot install this"
+unset EMERGE_FAILS
+count=$((count + 1))
+[ -z "$(ls "$TMPDIR")" ] || { failed=$((failed + 1)); echo "FAIL: trials are left"; }
 # only 'yes' hides what emerge needs
 respects() {  # <EMERGE_DEFAULT_OPTS> <what emerge gets>
     NEEDS= OPTS_VAR=$1 expect 0 "" use -j b

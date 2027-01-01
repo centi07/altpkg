@@ -248,9 +248,10 @@ stay. Testing versions that are needed too are accepted at the same time. `-p`, 
 `use list` and `use remove <package>...` work like those of `testing`; `use remove` takes
 out all lines of the package. Licenses and masked packages are still up to you.
 
-Portage does not tell which flags are missing if `EMERGE_DEFAULT_OPTS` has
-`--binpkg-respect-use=y`. altpkg leaves it out for this question only, which does not
-change what emerge chooses. `--binpkg-respect-use=n` stays, as it does.
+altpkg first tries the changes in a temporary configuration, with the options that emerge
+has for an installation, and adds what is still missing. It only offers changes with which
+emerge can install the package. This also works with `--binpkg-respect-use=y` in
+`EMERGE_DEFAULT_OPTS`, with which emerge itself does not propose USE flags.
 
 After `remove` and `purge` with package names altpkg shows the entries that are left in
 these two files and asks whether to remove them too. With `-y` they stay.

@@ -2443,49 +2443,78 @@ typedef struct {
     const char* repository;
     const char* keyword;  // to accept, or NULL
     const char* use;      // flags to set, or NULL
-    int rebuild;          // installed in this version, but has to be installed again
+    int merged;           // emerge would install it
+    int rebuild;          // it is installed in this version already
     int binary;
 } Change;
 
 typedef struct {
     Change* items;
     size_t count;
-    char* output;  // of emerge
-    char* text;    // the strings of the items
-    char* merges;  // and these
-    Args buffers;  // and these
+    Args buffers;  // the strings of the items
 } ChangeList;
 
 static void freeChanges(ChangeList* list) {
     free(list->items);
-    free(list->output);
-    free(list->text);
-    free(list->merges);
     for (size_t i = 0; i < list->buffers.count; i++) free((char*)list->buffers.items[i]);
     freeArgs(&list->buffers);
 }
 
-static Change* changeFor(ChangeList* list, const char* name) {
+static const char* keepText(ChangeList* list, const char* text) {
+    char* copy = makeText("%s", text);
+    addArg(&list->buffers, copy);
+    return copy;
+}
+
+static Change* findChange(const ChangeList* list, const char* name) {
     for (size_t i = 0; i < list->count; i++) {
         if (strcmp(list->items[i].name, name) == 0) return &list->items[i];
     }
+    return NULL;
+}
+
+static Change* changeFor(ChangeList* list, const char* name, const char* version) {
+    Change* change = findChange(list, name);
+    if (change) return change;
     Change* items = realloc(list->items, (list->count + 1) * sizeof(*items));
     if (!items) {
         fprintf(stderr, "Error: Out of memory.\n");
         exit(1);
     }
     list->items = items;
-    Change* change = &items[list->count++];
+    change = &items[list->count++];
     memset(change, 0, sizeof(*change));
-    change->name = name;
+    change->name = keepText(list, name);
+    change->version = keepText(list, version);
     return change;
 }
 
-// With --binpkg-respect-use=y Portage does not say which USE flags are missing. Without
-// it, it chooses the same binary packages and does. 'n' would choose others, so it stays.
-static void allowUseProposals(void) {
+// Add flags like "x -y +z". Returns whether that changed anything, or -1 if a flag was
+// wanted the other way round before.
+static int needFlags(ChangeList* list, Change* change, char* flags) {
+    int changed = 0;
+    for (char* flag; (flag = nextField(&flags, ' '));) {
+        flag += *flag == '+';
+        if (!isUseFlag(flag)) continue;
+        const char* use = change->use ? change->use : "";
+        if (containsWord(use, flag)) continue;
+        char* opposite = *flag == '-' ? makeText("%s", flag + 1) : makeText("-%s", flag);
+        const int conflict = containsWord(use, opposite);
+        free(opposite);
+        if (conflict) return -1;
+        char* all = makeText("%s%s%s", use, *use ? " " : "", flag);
+        addArg(&list->buffers, all);
+        change->use = all;
+        changed = 1;
+    }
+    return changed;
+}
+
+// With --binpkg-respect-use=y in EMERGE_DEFAULT_OPTS Portage does not say which USE flags
+// are missing. Returns the options without it, or NULL if it is not there.
+static char* optionsForProposals(void) {
     char options[8192];
-    if (capture(ARGS("portageq", "envvar", "EMERGE_DEFAULT_OPTS"), options, sizeof(options)) != 0) return;
+    if (capture(ARGS("portageq", "envvar", "EMERGE_DEFAULT_OPTS"), options, sizeof(options)) != 0) return NULL;
     char* kept = makeText("");
     int dropped = 0;
     for (const char* word = options; *(word += strspn(word, " \t\n"));) {
@@ -2495,8 +2524,8 @@ static void allowUseProposals(void) {
         if (length >= size && strncmp(word, NAME, size) == 0 && (length == size || word[size] == '=')) {
             const char* value = length > size ? word + size + 1 : next + strspn(next, " \t\n");
             size_t end = strcspn(value, " \t\n");
-            int yes = (end == 1 && *value == 'y') || (end == 4 && (strncmp(value, "True", 4) == 0));
-            int no = (end == 1 && *value == 'n') || (end == 5 && (strncmp(value, "False", 5) == 0));
+            int yes = (end == 1 && *value == 'y') || (end == 4 && strncmp(value, "True", 4) == 0);
+            int no = (end == 1 && *value == 'n') || (end == 5 && strncmp(value, "False", 5) == 0);
             if (yes || (length == size && !no)) {
                 dropped = 1;
                 word = length == size && yes ? value + end : next;
@@ -2508,13 +2537,15 @@ static void allowUseProposals(void) {
         kept = longer;
         word = next;
     }
-    if (dropped) setenv("EMERGE_DEFAULT_OPTS", kept, 1);
+    if (dropped) return kept;
     free(kept);
+    return NULL;
 }
 
 // Read lines like "[ebuild   R   ~] category/name-1.2-r3:0/1::repository  USE=..."
-static void readMerges(ChangeList* list) {
-    char* rest = list->merges;
+static void readMerges(ChangeList* list, const char* output) {
+    char* text = makeText("%s", output);
+    char* rest = text;
     for (char* line; (line = nextField(&rest, '\n'));) {
         int binary = strncmp(line, "[binary ", 8) == 0;
         char* end = strchr(line, ']');
@@ -2537,49 +2568,49 @@ static void readMerges(ChangeList* list) {
             free(without);
         }
         char* version = cutAtom(atom);
-        if (!version || !isPackageName(atom)) continue;
-        int known = 0;
-        for (size_t i = 0; i < list->count; i++) known |= strcmp(list->items[i].name, atom) == 0;
-        if (!known && !rebuild) continue;
-        Change* change = changeFor(list, atom);
-        if (!change->version) change->version = version;
-        if (repository && isRepositoryName(repository)) change->repository = repository;
+        if (!version || !isPackageName(atom) || (!rebuild && !findChange(list, atom))) continue;
+        Change* change = changeFor(list, atom, version);
+        change->version = keepText(list, version);
+        if (repository && isRepositoryName(repository)) change->repository = keepText(list, repository);
+        change->merged = 1;
         change->rebuild |= rebuild;
         change->binary = binary;
     }
+    free(text);
 }
 
-// Ask emerge what these packages and their dependencies need: versions of the testing
-// branch and, with 'use', USE flags. Anything else is an error. Returns 0 on success;
-// without any needed change the list is empty.
-static int neededChanges(ChangeList* list, const Options* opts, int use) {
-    allowUseProposals();
-    Args args = ARGS("emerge", "--pretend", "--verbose", "--color=n", "--nospinner", "--autounmask=y",
-                     "--autounmask-write=n", "--autounmask-backtrack=y", "--oneshot");
-    addSourceFlags(&args, opts->source);
-    addAll(&args, &opts->names);
-    int result = captureAll(args, 2, &list->output);
-    list->text = makeText("%s", list->output);
-    list->merges = makeText("%s", list->output);
-
+// Read which changes emerge proposes. Returns 1 if there are new ones, 0 if not, and -1
+// after an error message if altpkg does not make them.
+static int readProposals(ChangeList* list, const char* output, int use) {
     enum { NOTHING, KEYWORDS, USE, OTHERS } section = NOTHING;
-    int known = 0, unwanted = 0;
-    char* rest = list->text;
-    for (char* line; (line = nextField(&rest, '\n'));) {
+    int found = 0, unwanted = 0;
+    char* text = makeText("%s", output);
+    char* rest = text;
+    for (char* line; found >= 0 && (line = nextField(&rest, '\n'));) {
         if (strncmp(line, "The following ", 14) == 0 && strstr(line, " changes are necessary")) {
-            section = strncmp(line + 14, "keyword ", 8) == 0      ? KEYWORDS
-                      : use && strncmp(line + 14, "USE ", 4) == 0 ? USE
-                                                                  : OTHERS;
-            known = 1;
+            section = strncmp(line + 14, "keyword ", 8) == 0 ? KEYWORDS
+                      : strncmp(line + 14, "USE ", 4) == 0   ? USE
+                                                             : OTHERS;
             if (section == OTHERS) {
                 fprintf(stderr, "%s\n", line);
                 unwanted = 1;
             }
             continue;
         }
-        if (section == OTHERS) {
-            if (*line) fprintf(stderr, "%s\n", line);
+        // Without a proposal: "- category/name-1.2::repository (Change USE: +flag)"
+        char* hint = strncmp(line, "- ", 2) == 0 ? strstr(line, " (Change USE: ") : NULL;
+        if (hint && found == 0) {
+            *hint = '\0';
+            hint += strlen(" (Change USE: ");
+            hint[strcspn(hint, ",)")] = '\0';
+            char* atom = line + 2;
+            char* version = cutAtom(atom);
+            if (!version || !isPackageName(atom)) continue;
+            // Only the first one: the others are alternatives
+            found = needFlags(list, changeFor(list, atom, version), hint) == 1;
+            break;
         }
+        if (section == OTHERS && *line) fprintf(stderr, "%s\n", line);
         if (!*line) section = NOTHING;
         if ((section != KEYWORDS && section != USE) || !strchr("=>", *line)) continue;
         char* atom = nextField(&line, ' ');
@@ -2587,40 +2618,196 @@ static int neededChanges(ChangeList* list, const Options* opts, int use) {
         char* version = cutAtom(atom);
         if (!version || !isPackageName(atom) || (section == KEYWORDS && (!line || *line != '~'))) {
             fprintf(stderr, "Error: %s has no version for this kind of computer.\n", atom);
-            return 1;
+            found = -1;
+            break;
         }
-        Change* change = changeFor(list, atom);
-        if (!change->version) change->version = version;
-        if (section == KEYWORDS) {
-            change->keyword = nextField(&line, ' ');
-        } else if (!change->use) {
-            change->use = line;
-        } else {  // another slot, and the file has one line for all of them
-            for (char* flag; (flag = nextField(&line, ' '));) {
-                if (!*flag || containsWord(change->use, flag)) continue;
-                change->use = makeText("%s %s", change->use, flag);
-                addArg(&list->buffers, change->use);
-            }
+        Change* change = changeFor(list, atom, version);
+        if (section == USE) {
+            found |= needFlags(list, change, line) == 1;
+        } else if (!change->keyword) {
+            change->keyword = keepText(list, nextField(&line, ' '));
+            found = 1;
         }
     }
-    if (unwanted) {
-        fprintf(stderr, "Error: This also needs the changes above, which altpkg does not make%s. Nothing was changed.\n",
-                !use && strstr(list->output, "The following USE changes") ? " here (USE flags: altpkg use)" : "");
+    free(text);
+    if (unwanted && found >= 0) {
+        fprintf(stderr, "Error: This also needs the changes above, which altpkg does not make. Nothing was changed.\n");
+        return -1;
+    }
+    if (found > 0 && !use) {
+        int missing = 0;
+        for (size_t i = 0; i < list->count; i++) {
+            if (!list->items[i].use) continue;
+            if (missing++ == 0) fprintf(stderr, "These packages need other USE flags:\n");
+            fprintf(stderr, "  %s %s\n", list->items[i].name, list->items[i].use);
+        }
+        if (missing > 0) {
+            fprintf(stderr, "Error: 'altpkg use' also sets USE flags, 'altpkg testing' does not. Nothing was changed.\n");
+            return -1;
+        }
+    }
+    return found;
+}
+
+// Create a directory that looks like the configuration of Portage, with links to the real
+// one and a file of our own in the directories for package.accept_keywords and package.use
+static int createTrial(char* root, size_t size) {
+    const char* temporary = getenv("TMPDIR");
+    char path[4096], real[4096], link[4200];
+    if (snprintf(root, size, "%s/altpkg.XXXXXX", temporary && *temporary == '/' ? temporary : "/tmp") >= (int)size ||
+        !mkdtemp(root)) {
         return 1;
     }
-    // These stay, whatever is changed
-    static const char* const PROBLEMS[] = {"REQUIRED_USE flag constraints are unsatisfied", "emerge: there are no ",
-                                           "section of the Gentoo Linux x86 Handbook"};
-    int impossible = result != 0 && !known;
-    for (size_t i = 0; i < sizeof(PROBLEMS) / sizeof(PROBLEMS[0]); i++) {
-        impossible |= result != 0 && strstr(list->output, PROBLEMS[i]) != NULL;
+    snprintf(path, sizeof(path), "%s/etc", root);
+    int failed = mkdir(path, 0700) != 0;
+    snprintf(path, sizeof(path), "%s/etc/portage", root);
+    failed |= mkdir(path, 0700) != 0;
+    for (int file = -1; file < PACKAGE_FILES && !failed; file++) {
+        char name[128] = "/etc/portage";
+        if (file >= 0) {
+            snprintf(name, sizeof(name), "/etc/portage/%s", PACKAGE_FILE_NAMES[file]);
+            snprintf(path, sizeof(path), "%s%s", root, name);
+            failed |= mkdir(path, 0700) != 0;
+        }
+        if (failed || !systemPath(real, sizeof(real), name)) return 1;
+        struct stat st;
+        if (stat(real, &st) != 0) continue;
+        if (!S_ISDIR(st.st_mode)) {
+            snprintf(link, sizeof(link), "%s/packages", path);
+            failed |= symlink(real, link) != 0;
+            continue;
+        }
+        DIR* dir = opendir(real);
+        if (!dir) return 1;
+        for (struct dirent* entry; (entry = readdir(dir));) {
+            const char* item = entry->d_name;
+            if (*item == '.') continue;
+            if (file < 0 && (strcmp(item, PACKAGE_FILE_NAMES[0]) == 0 || strcmp(item, PACKAGE_FILE_NAMES[1]) == 0)) continue;
+            char* source = makeText("%s/%s", real, item);
+            // The profile may be a relative link
+            char* target = realpath(source, NULL);
+            if (snprintf(link, sizeof(link), "%s/%s", path, item) >= (int)sizeof(link)) failed = 1;
+            failed |= symlink(target ? target : source, link) != 0;
+            free(target);
+            free(source);
+        }
+        closedir(dir);
     }
-    if (impossible) {
-        fprintf(stderr, "%s\nError: emerge cannot install this.\n", list->output);
-        return 1;
+    return failed;
+}
+
+// Removes only links and our own files and directories
+static void removeTrial(const char* root) {
+    static const char* const DIRECTORIES[] = {"/etc/portage/package.accept_keywords", "/etc/portage/package.use",
+                                              "/etc/portage", "/etc", ""};
+    for (size_t i = 0; i < sizeof(DIRECTORIES) / sizeof(DIRECTORIES[0]); i++) {
+        char* path = makeText("%s%s", root, DIRECTORIES[i]);
+        DIR* dir = opendir(path);
+        for (struct dirent* entry; dir && (entry = readdir(dir));) {
+            if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) continue;
+            char* item = makeText("%s/%s", path, entry->d_name);
+            unlink(item);
+            free(item);
+        }
+        if (dir) closedir(dir);
+        rmdir(path);
+        free(path);
     }
-    if (list->count > 0) readMerges(list);
-    return 0;
+}
+
+static int writeTrial(const char* root, const ChangeList* list) {
+    int failed = 0;
+    for (int file = 0; file < PACKAGE_FILES; file++) {
+        // Portage reads the files sorted by name, and the last line wins
+        char* path = makeText("%s/etc/portage/%s/zzzz-altpkg", root, PACKAGE_FILE_NAMES[file]);
+        FILE* out = fopen(path, "w");
+        free(path);
+        for (size_t i = 0; out && i < list->count; i++) {
+            const Change* change = &list->items[i];
+            const char* value = file == FILE_USE ? change->use : change->keyword;
+            if (value) fprintf(out, "%s %s\n", change->name, value);
+        }
+        failed |= !out || fclose(out) != 0;
+    }
+    return failed;
+}
+
+static void setOrUnset(const char* name, const char* value) {
+    if (value) {
+        setenv(name, value, 1);
+    } else {
+        unsetenv(name);
+    }
+}
+
+// Ask emerge what these packages and their dependencies need: versions of the testing
+// branch and, with 'use', USE flags. Then try that with the options that an installation
+// has, until emerge needs nothing more. Returns 0 on success; without any needed change
+// the list is empty.
+static int neededChanges(ChangeList* list, const Options* opts, int use) {
+    char* output;
+    Args args = ARGS("emerge", "--pretend", "--verbose", "--color=n", "--nospinner", "--autounmask=y",
+                     "--autounmask-write=n", "--autounmask-backtrack=y", "--oneshot");
+    addSourceFlags(&args, opts->source);
+    char* options = optionsForProposals();
+    if (options && opts->source != SOURCE_BIN_ONLY) {
+        // Binary packages must have the wanted flags, so find out what building would need
+        addArg(&args, "--usepkg=n");
+        addArg(&args, "--getbinpkg=n");
+    }
+    addAll(&args, &opts->names);
+    const char* before = getenv("EMERGE_DEFAULT_OPTS");
+    char* saved = before ? makeText("%s", before) : NULL;
+    if (options) setenv("EMERGE_DEFAULT_OPTS", options, 1);
+    int code = captureAll(args, 2, &output);
+    if (options) setOrUnset("EMERGE_DEFAULT_OPTS", saved);
+    free(saved);
+    int found = readProposals(list, output, use);
+    if (found <= 0 && (found < 0 || code == 0 || !options)) {
+        if (found == 0 && code != 0) fprintf(stderr, "%s\nError: emerge cannot install this.\n", output);
+        free(output);
+        free(options);
+        return found < 0 || code != 0;
+    }
+    free(options);
+
+    char root[2048];
+    int result = createTrial(root, sizeof(root)) || writeTrial(root, list);
+    if (result) fprintf(stderr, "Error: Cannot create a temporary configuration: %s\n", strerror(errno));
+    before = getenv("PORTAGE_CONFIGROOT");
+    saved = before ? makeText("%s", before) : NULL;
+    char* configuration = makeText("%s/", root);
+    // Every round finds at least one more flag
+    for (int round = 0; result == 0; round++) {
+        free(output);
+        args = ARGS("emerge", "--pretend", "--verbose", "--color=n", "--nospinner", "--oneshot");
+        addSourceFlags(&args, opts->source);
+        addAll(&args, &opts->names);
+        setenv("PORTAGE_CONFIGROOT", configuration, 1);
+        code = captureAll(args, 2, &output);
+        setOrUnset("PORTAGE_CONFIGROOT", saved);
+        if (code == 0) break;
+        found = round < 20 ? readProposals(list, output, use) : 0;
+        if (found == 0) fprintf(stderr, "%s\nError: emerge cannot install this.\n", output);
+        result = found <= 0 || writeTrial(root, list);
+    }
+    removeTrial(root);
+    free(configuration);
+    free(saved);
+    if (result == 0) {
+        readMerges(list, output);
+        // What only building would need is not needed for binary packages
+        size_t count = 0;
+        int needed = 0;
+        for (size_t i = 0; i < list->count; i++) {
+            if (!list->items[i].merged) continue;
+            needed |= list->items[i].keyword || list->items[i].use;
+            list->items[count++] = list->items[i];
+        }
+        list->count = needed ? count : 0;
+    }
+    free(output);
+    return result;
 }
 
 // Whether the package of the atom is installed, in any version, slot and from any
