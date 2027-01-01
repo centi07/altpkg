@@ -194,7 +194,7 @@ every distribution: an array of packages, also for `info`.
   versions at once.
 - `available` is the best version you can install now.
 - Everything except `name` and `installed` is `null` if unknown. Debian never
-  has a `repository`.
+  has a `repository`, and on Arch `search` has a `homepage` only with `-i`.
 - Without matches you get `[]` and a non-zero exit code. Errors go to stderr.
 - Gentoo needs `app-portage/eix` for this.
 

@@ -1124,18 +1124,37 @@ static int debianInstalled(PackageList* list, const char* pattern) {
     return result;
 }
 
-// What apt would install for these names, in the same order
+// What apt would install for these names
 static int debianAvailable(PackageList* list, const Args* names) {
-    int result = 0;
-    for (size_t i = 0; i < names->count;) {
+    const size_t few = 200;
+    int result = 0, code;
+    Args rest = {0};
+    if (names->count > few) {
+        // 'apt-cache show' gets very slow with many names, so read everything at
+        // once. Only packages that are in no repository are missing there.
+        PackageList all = {0};
+        parseBlocks(&all, captureFor(list, ARGS("apt-cache", "dumpavail"), &code), 0);
+        sortPackages(&all);
+        for (size_t i = 0; i < names->count; i++) {
+            const Package* found = findPackage(&all, names->items[i]);
+            if (found) {
+                *addPackage(list, found->name) = *found;
+            } else {
+                addArg(&rest, names->items[i]);
+            }
+        }
+        freePackages(&all);
+    } else {
+        addAll(&rest, names);
+    }
+    for (size_t i = 0; i < rest.count;) {
         Args args = ARGS("apt-cache", "show", "--no-all-versions");
-        // In parts, as the length of a command line is limited
-        for (size_t end = i + 5000; i < end && i < names->count; i++) addArg(&args, names->items[i]);
-        int code;
+        for (size_t end = i + few; i < end && i < rest.count; i++) addArg(&args, rest.items[i]);
         char* text = captureFor(list, args, &code);
         parseBlocks(list, text, 0);
         if (code != 0) result = code;
     }
+    freeArgs(&rest);
     return result;
 }
 
@@ -1398,6 +1417,13 @@ static int archJson(CommandId id, const Options* opts) {
         Args args = ARGS(local ? "pacman" : tool, local ? "-Qs" : "-Ss", "--color", "never", pattern);
         parseArchSearch(&list, captureFor(&list, args, &result), opts->exact ? text : NULL);
         free(pattern);
+        if (local && list.count > 0) {
+            // Ask again by name, as a search does not print the homepage
+            args = ARGS("pacman", "-Qi", "--color", "never");
+            for (size_t i = 0; i < list.count; i++) addArg(&args, list.items[i].name);
+            list.count = 0;
+            parseBlocks(&list, captureFor(&list, args, &result), 1);
+        }
     } else {
         char ignored[16];
         if (id == CMD_INFO) local = capture(ARGS("pacman", "-Q", text), ignored, sizeof(ignored)) == 0;
@@ -1407,8 +1433,8 @@ static int archJson(CommandId id, const Options* opts) {
     }
 
     if (local) {
-        // So far these are the installed versions. Look each package up in the
-        // repositories; a linear search would be slow, and the sort is not stable
+        // So far these are the installed versions. The first repository that has a
+        // package wins, so go through the repositories in their order
         archRepositories(&other);
         PackageList first = {0};
         for (size_t i = 0; i < list.count; i++) {

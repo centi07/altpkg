@@ -45,6 +45,17 @@ if [ -n "$JSON" ] && [ "$name" != "$FAIL" ]; then
             printf 'installed\tab\t1.0\thttps://ab\tShort ab\n'
             printf 'config-files\tgone\t1.0\t\tRemoved\n'
             printf 'installed\tlocal\t3\t\tNot in apt\n' ;;
+        "apt-cache search many")
+            echo "zz - Long zz"
+            i=0
+            while [ $i -lt 200 ]; do echo "p$i - Many"; i=$((i + 1)); done
+            echo "local - Not in a repository" ;;
+        "apt-cache dumpavail")
+            echo "Package: other"; echo "Version: 1"; echo
+            i=0
+            while [ $i -lt 200 ]; do echo "Package: p$i"; echo "Version: $i"; echo; i=$((i + 1)); done
+            echo "Package: zz"; echo "Version: 9"; echo ;;
+        "apt-cache show --no-all-versions local") echo "Package: local"; echo "Version: 3" ;;
         "apt-cache search "*) printf 'zz - Long zz\nab - Long ab\n' ;;
         "apt-cache show "*)
             printf 'Package: zz\nVersion: 9\nDescription-en: Long zz\n more: text\nDescription-md5: 123\n\n'
@@ -335,6 +346,12 @@ prints "  {\"name\": \"ab\", \"installed\": [\"1.0\"], \"available\": \"1.1\", \
   {\"name\": \"local\", \"installed\": [\"3\"], \"available\": null, \"repository\": null, \"homepage\": null, \"description\": \"Not in apt\"}"
 expect 0 "$query [*a*]$nl$show [ab] [local]" search -ij a
 expect 0 "$show [ab]$nl$query" info -j ab
+expect 0 "apt-cache [search] [many]${nl}apt-cache [dumpavail]$nl$show [local]$nl$query" search -j many
+says '"name": "zz", "installed": [], "available": "9"'
+says '"name": "p199", "installed": [], "available": "199"'
+says '"name": "local", "installed": ["3"], "available": "3"'
+count=$((count + 1))
+[ "$(grep -c '"name"' "$work/out")" = 202 ] || { echo "FAIL: not 202 packages"; failed=$((failed + 1)); }
 expect 1 "" search -ijd a
 FAIL=apt-cache FAIL_CODE=100 expect 100 "$show [a]$nl$query" info -j a
 says "[]"
@@ -381,8 +398,9 @@ expect 0 "pacman [-Ss] [--color] [never] [a]${nl}pacman [-Q]" search -j a
 prints "$ab,$nl$zz"
 expect 0 "pacman [-Ss] [--color] [never] [^zz\$]${nl}pacman [-Q]" search -je zz
 prints "$zz"
-expect 0 "pacman [-Qs] [--color] [never] [a]${nl}pacman [-Sl]" search -ij a
-prints "$ab"
+expect 0 "pacman [-Qs] [--color] [never] [a]${nl}pacman [-Qi] [--color] [never] [ab]${nl}pacman [-Sl]" \
+    search -ij a
+says '"repository": "core", "homepage": "https://ab"'
 expect 0 "pacman [-Qi] [--color] [never]${nl}pacman [-Sl]" list -j
 prints '  {"name": "ab", "installed": ["1-1"], "available": "2-1", "repository": "core", "homepage": "https://ab", "description": "The ab"},
   {"name": "local", "installed": ["3-1"], "available": null, "repository": null, "homepage": null, "description": null}'
