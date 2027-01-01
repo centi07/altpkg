@@ -38,6 +38,13 @@ case "$name $*" in
         [ -z "$HANG" ] || { echo $$ > "$HANG"; exec /bin/sleep 30; }
         printf '%s\n' "" "These are the packages that would be merged, in order:" "" "$PLAN"
         exit "${PLAN_CODE:-0}" ;;
+    "emerge --pretend --color=n --nospinner --update --oneshot "*)
+        [ -z "$PLANS" ] || echo x >> "$PLANS"
+        printf '%s\n' "These are the packages that would be merged, in order:"
+        printf '%s\n' "$HOLD" >&2; exit 0 ;;
+    "portageq envvar CONFIG_PROTECT") printf '%s\n' "${PROTECT-/etc /usr/share/nope}"; exit 0 ;;
+    "find "*._cfg*) exec "$(PATH=/usr/bin:/bin command -v find)" "$@" ;;
+    "pacdiff --output") printf '/etc/b.conf.pacnew\n/etc/a.pacsave\n'; exit 0 ;;
     "eix --nocolor --pure-packages --only-names -u") printf "$NEWER" ;;
     "du -sh "*) printf '8,0K\t%s\n' "$3" ;;
     "eclean-dist --deep") printf '%s\n' ">>> Cleaning distfiles..." " [   19.5 K ] a.tar.gz" " ===========" \
@@ -85,7 +92,8 @@ if [ -n "$JSON" ] && [ "$name" != "$FAIL" ]; then
         "pacman -Qi "*)
             printf 'Name            : ab\nVersion         : 1-1\nDescription     : The ab\n'
             printf 'URL             : https://ab\nOptional Deps   : x: for x\n                  y: for y\n\n'
-            printf 'Name            : local\nVersion         : 3-1\nDescription     : None\n\n' ;;
+            printf 'Name            : local\nVersion         : 3-1\nDescription     : None\n\n'
+            case "$*" in *" held"*) printf 'Name            : held\nVersion         : 1-1\n\n' ;; esac ;;
         "pacman -Si "*|"yay -Si "*)
             printf 'Repository      : extra\nName            : zz\nVersion         : 9-1\n'
             printf 'Description     : The long\n                  zz\nURL             : https://zz\n\n' ;;
@@ -112,7 +120,8 @@ printf 'ARCH: amd64\n\nCPV: a/b-2\nUSE: x\n\nCPV: a/d-1\n' > "$work/root/var/cac
 export ALTPKG_ROOT="$work/root"
 export XDG_CACHE_HOME=/nonexistent  # nothing is kept, except in the tests of that
 for tool in emerge eix eix-update equery eselect portageq apt apt-cache dpkg pacman pactree \
-    dpkg-query apt-get paccache pgrep du find eclean-dist eclean-pkg eclean-kernel; do
+    dpkg-query apt-get paccache pgrep du find eclean-dist eclean-pkg eclean-kernel \
+    dispatch-conf pacdiff; do
     cp "$work/stub" "$work/bin/$tool"
 done
 
@@ -274,6 +283,33 @@ PLAN='[ebuild     U  ] a/b-1.5 [1]
 [binary     U  ] a/b-2-4 [1]
 [ebuild     U  ] a/b-1.6 [1]' expect 0 "$updates" list -ju
 says '"available": "2", "available_from": "binary"'
+# versions that are held back
+mkdir -p "$work/root/var/db/pkg/a/c-1"
+echo 0 | tee "$work/root/var/db/pkg/a/b-2/SLOT" "$work/root/var/db/pkg/a/c-1/SLOT" > /dev/null
+HOLD='WARNING: One or more updates/rebuilds have been skipped due to a dependency conflict:
+
+a/c:0
+
+  (a/c-2:0/2::gentoo, ebuild scheduled for merge) USE="" conflicts with
+    =a/c-1*:0/1= required by (x/y-3.1-r2:0/0::gentoo, installed) USE="z"
+    ^                 ^^^
+    =a/c-1*:= required by (x/y-3.1-r2:0/0::gentoo, installed) USE="z"
+    <a/c-2 required by (x/w-1:0/0::gentoo, installed) USE=""
+
+other/one:0
+    <other/one-2 required by (x/v-1:0/0::gentoo, installed) USE=""'
+export HOLD
+PLAN='[ebuild     U  ] a/b-2 [1]' expect 0 "$updates" list -jua
+says '"description": "Say \"hi\" \\ ó \ufffd"},'
+says '"description": null, "held": true, "held_by": ["x/y-3.1-r2", "x/w-1"]}'
+PLAN='[ebuild     U  ] a/b-2 [1]' expect 0 "$updates" list -ju
+says_not "held"
+HOLD= expect 0 "$updates" list -jua
+says '"held": true, "held_by": []}'
+PLAN_CODE=1 expect 0 "$updates" list -jua
+says_not '"held"'
+expect 1 "" list -ja
+says "together with '-u'"
 PLAN_CODE=1 expect 0 "$updates" list -ju
 says "emerge cannot plan"
 says '"name": "a/c"'
@@ -289,6 +325,12 @@ says "No updates found"
 NEWER='a/b\na/c\na/d\n' PLAN='[ebuild     U  ] a/b-2 [1]
 [ebuild     U  ] a/d-2 [1]' expect 0 "$names$nl""eix [-c] [-e] [a/b] [-o] [-e] [a/d]" list -u
 says "does not install now: 1"
+NEWER='a/b\na/c\n' PLAN='[ebuild     U  ] a/b-2 [1]' expect 0 "$names$nl""eix [-c] [-e] [a/b]" list -ua
+says "  a/c, held back by x/y-3.1-r2 x/w-1"
+NEWER='a/c\na/b\n' PLAN='[ebuild     U  ] a/b-2 [1]' expect 0 "$names$nl""eix [-c] [-e] [a/b]" list -ua
+NEWER='a/b\n' expect 1 "$names" list -ua
+says "No updates found"
+says "  a/b"
 NEWER='a/b\n' expect 1 "$names" list -u
 says "No updates found"
 NEWER='a/b\n' PLAN_CODE=1 expect 0 "$names$nl""eix [-c] [-e] [a/b]" list -u
@@ -352,8 +394,13 @@ plans 2 "failed plans"
 kept "" 1 ""
 kept "" 1 ""
 plans 1 "a plan without updates"
+for i in 1 2; do
+    NEWER='a/c\n' PLANS=$work/plans XDG_CACHE_HOME=$work/cache EIX_DB=$work/eix.db expect 1 "$names" list -ua
+    says "  a/c, held back by x/y-3.1-r2 x/w-1"
+done
+plans 1 "the reasons"  # the plan itself is known
 count=$((count + 1))
-[ "$(ls -A "$work/cache/altpkg")" = updates ] || { failed=$((failed + 1)); echo "FAIL: files left in the cache"; }
+[ "$(ls -A "$work/cache/altpkg" | tr '\n' ' ')" = "held updates " ] || { failed=$((failed + 1)); echo "FAIL: files left in the cache"; }
 
 # a killed altpkg takes its emerge with it
 NEWER='a/b\n' HANG=$work/hang PATH=$work/bin "$altpkg" list -u > /dev/null 2>&1 &
@@ -402,6 +449,25 @@ expect 1 "" overlay add x git
 expect 1 "" overlay nope
 NO_MODULE=1 expect 1 "" overlay list
 says "app-eselect/eselect-repository"
+
+# configuration files
+expect 1 "" config -p
+says "No configuration files are waiting."
+JSON=1 expect 1 "" config -j
+says "[]"
+mkdir -p "$work/root/etc/x y"
+touch "$work/root/etc/._cfg0000_b" "$work/root/etc/x y/._cfg0001_a b" "$work/root/etc/._cfg0000_" "$work/root/etc/other"
+expect 0 "" config --pretend
+says "$work/root/etc/b"
+says "$work/root/etc/x y/a b"
+JSON=1 expect 0 "" config -j
+prints "  {\"file\": \"$work/root/etc/b\", \"update\": \"$work/root/etc/._cfg0000_b\"},
+  {\"file\": \"$work/root/etc/x y/a b\", \"update\": \"$work/root/etc/x y/._cfg0001_a b\"}"
+PROTECT=/nope expect 1 "" config -p
+expect 0 "${R}dispatch-conf" config
+FAIL=dispatch-conf expect 1 "${R}dispatch-conf" config
+expect 1 "" config a
+expect 1 "" config -y
 
 # clean: du and find are fake too, nothing is ever deleted
 export FAKE=$work/fake
@@ -521,6 +587,8 @@ expect 0 "${R}apt-get [clean]" clean -y
 expect 1 "apt-get [clean] [--simulate]" clean < "$work/no"
 expect 1 "" clean -k
 says "only supported on Gentoo"
+expect 1 "" config
+says "not supported on Debian"
 expect 1 "" overlay list
 says "only supported on Gentoo"
 expect 1 "" install -b a
@@ -583,6 +651,12 @@ expect 0 "pacman [-Qu]" list -u
 expect 0 "pacman [-Ql] [a]" files a
 expect 0 "pacman [-Qo] [/bin/ls]" owner /bin/ls
 expect 0 "pactree [--reverse] [--depth] [1] [a]" depends a
+expect 0 "" config -p
+says "/etc/a$nl/etc/b.conf"
+JSON=1 expect 0 "" config -j
+prints '  {"file": "/etc/a", "update": "/etc/a.pacsave"},
+  {"file": "/etc/b.conf", "update": "/etc/b.conf.pacnew"}'
+expect 0 "${R}pacdiff" config
 expect 0 "paccache [-d]${nl}paccache [-d] [-u] [-k0]" clean -p
 expect 0 "${R}paccache [-r]$nl${R}paccache [-r] [-u] [-k0]" clean -y
 without paccache
@@ -611,6 +685,9 @@ prints '  {"name": "ab", "installed": ["1-1"], "installed_from": "pacman", "avai
   {"name": "local", "installed": ["3-1"], "installed_from": "aur", "available": "4-1", "available_from": "aur", "repository": null, "homepage": null, "description": null}'
 NOTHING=1 expect 1 "pacman [-Qu] [--color] [never]" list -ju
 says "[]"
+expect 0 "pacman [-Qu] [--color] [never]${nl}pacman [-Qi] [--color] [never] [ab] [local] [held]${nl}pacman [-Sl]" list -jua
+says '"name": "held", "installed": ["1-1"], "installed_from": "aur", "available": "2-1"'
+says '"held": true, "held_by": []}'
 expect 0 "pacman [-Si] [--color] [never] [zz]${nl}pacman [-Q]" info -j zz
 prints '  {"name": "zz", "installed": [], "installed_from": null, "available": "9-1", "available_from": "pacman", "repository": "extra", "homepage": "https://zz", "description": "The long zz"}'
 expect 0 "pacman [-Qi] [--color] [never] [aur]${nl}pacman [-Sl]" info -j aur

@@ -28,7 +28,7 @@ typedef enum {
 typedef enum {
     CMD_INSTALL, CMD_REMOVE, CMD_PURGE, CMD_UPDATE, CMD_UPGRADE, CMD_SEARCH,
     CMD_INFO, CMD_LIST, CMD_FILES, CMD_OWNER, CMD_DEPENDS,
-    CMD_CLEAN
+    CMD_CLEAN, CMD_CONFIG
 } CommandId;
 
 // NULL-terminated argument vector for a child process
@@ -225,8 +225,8 @@ static int runRoot(Args args) {
 }
 
 // Run a command and store its whole stdout in a new string, which the caller
-// frees. Its stderr stays visible unless quiet is set. With tied set, the command
-// ends if altpkg is killed. Frees args.
+// frees. Its stderr stays visible, is hidden if quiet is 1, or is stored too if it
+// is 2. With tied set, the command ends if altpkg is killed. Frees args.
 static int captureTied(Args args, int quiet, int tied, char** output) {
     int fds[2];
     size_t used = 0, capacity = 4096;
@@ -248,9 +248,10 @@ static int captureTied(Args args, int quiet, int tied, char** output) {
             prctl(PR_SET_PDEATHSIG, SIGTERM);
             if (getppid() != parent) _exit(1);  // killed before that
         }
-        int null = quiet ? open("/dev/null", O_WRONLY) : -1;
+        int null = quiet == 1 ? open("/dev/null", O_WRONLY) : -1;
         if (null >= 0) dup2(null, STDERR_FILENO);
         dup2(fds[1], STDOUT_FILENO);
+        if (quiet == 2) dup2(fds[1], STDERR_FILENO);
         close(fds[0]);
         close(fds[1]);
         execArgs(&args);
@@ -431,6 +432,8 @@ typedef struct {
     const char* repository;
     const char* homepage;
     const char* description;
+    int held;            // there is a newer version, but 'upgrade' skips it
+    const char* heldBy;  // packages that need the old one, separated by spaces
 } Package;
 
 typedef struct {
@@ -600,6 +603,18 @@ static void printJsonField(const char* key, const char* value) {
     }
 }
 
+// Print words separated by spaces as an array
+static void printJsonWords(const char* words) {
+    printf("[");
+    for (int first = 1; *(words += strspn(words, " ")); first = 0) {
+        size_t length = strcspn(words, " ");
+        if (!first) printf(", ");
+        printJsonString(words, length);
+        words += length;
+    }
+    printf("]");
+}
+
 // Print the packages as an array and free them. An empty one is a failure, like
 // a search without matches: 'result' is the exit code of the package manager.
 static int printJson(PackageList* list, int result) {
@@ -608,21 +623,18 @@ static int printJson(PackageList* list, int result) {
         const Package* package = &list->items[i];
         printf("%s\n  {\"name\": ", i > 0 ? "," : "");
         printJsonString(package->name, strlen(package->name));
-        printf(", \"installed\": [");
-        const char* version = package->installed ? package->installed : "";
-        for (int first = 1; *(version += strspn(version, " ")); first = 0) {
-            size_t length = strcspn(version, " ");
-            if (!first) printf(", ");
-            printJsonString(version, length);
-            version += length;
-        }
-        printf("]");
+        printf(", \"installed\": ");
+        printJsonWords(package->installed ? package->installed : "");
         printJsonField("installed_from", package->installedFrom);
         printJsonField("available", package->available);
         printJsonField("available_from", package->availableFrom);
         printJsonField("repository", package->repository);
         printJsonField("homepage", package->homepage);
         printJsonField("description", package->description);
+        if (package->held) {
+            printf(", \"held\": true, \"held_by\": ");
+            printJsonWords(package->heldBy ? package->heldBy : "");
+        }
         printf("}");
     }
     printf("%s]\n", list->count > 0 ? "\n" : "");
@@ -1029,6 +1041,77 @@ static int gentooCleanCommand(const Options* opts) {
     return cleanWith(gentooClean, opts);
 }
 
+/* ---------- configuration files ---------- */
+
+// Print the new versions of configuration files that wait for a decision. The
+// paths are in the list; 'name' of a package is the file, 'available' its update.
+static int printPending(PackageList* list, int json) {
+    size_t count = list->count;
+    if (json) printf("[");
+    for (size_t i = 0; i < count; i++) {
+        const Package* file = &list->items[i];
+        if (json) {
+            printf("%s\n  {\"file\": ", i > 0 ? "," : "");
+            printJsonString(file->name, strlen(file->name));
+            printJsonField("update", file->available);
+            printf("}");
+        } else {
+            printf("%s\n", file->name);
+        }
+    }
+    if (json) {
+        printf("%s]\n", count > 0 ? "\n" : "");
+    } else if (count == 0) {
+        printf("No configuration files are waiting.\n");
+    }
+    freePackages(list);
+    return count > 0 ? 0 : 1;
+}
+
+// Portage puts new versions of protected files next to them, as ._cfg0000_name
+static int gentooConfig(const Options* opts) {
+    if (!opts->pretend && !opts->json) return report("Config", runRoot(ARGS("dispatch-conf")));
+
+    PackageList list = {0};
+    int result;
+    char* dirs = captureFor(&list, ARGS("portageq", "envvar", "CONFIG_PROTECT"), &result);
+    if (result != 0) {
+        fprintf(stderr, "Error: Cannot read CONFIG_PROTECT from the Portage configuration.\n");
+        freePackages(&list);
+        return 1;
+    }
+    dirs[strcspn(dirs, "\n")] = '\0';
+    Args args = ARGS("find");
+    for (char* dir; (dir = nextField(&dirs, ' '));) {
+        char path[4096];
+        if (dir[0] != '/' || !systemPath(path, sizeof(path), dir) || access(path, F_OK) != 0) continue;
+        char* copy = strdup(path);
+        if (!copy) continue;
+        addArg(&list.buffers, copy);
+        addArg(&args, copy);
+    }
+    if (args.count == 1) {
+        freeArgs(&args);
+        return printPending(&list, opts->json);
+    }
+    addArg(&args, "-name");
+    addArg(&args, "._cfg????_*");
+    char* text;
+    captureAll(args, 1, &text);  // fails if it may not read everything
+    addArg(&list.buffers, text);
+    for (char* line; (line = nextField(&text, '\n'));) {
+        char* name = strrchr(line, '/');
+        if (!name || strlen(name) <= strlen("/._cfg0000_")) continue;
+        char* file = strdup(line);
+        if (!file) continue;
+        addArg(&list.buffers, file);
+        strcpy(file + (name - line) + 1, name + strlen("/._cfg0000_"));
+        addPackage(&list, file)->available = line;
+    }
+    sortPackages(&list);
+    return printPending(&list, opts->json);
+}
+
 // eix exits with 1 both for "no matches" and for a missing database
 static int checkEix(int result) {
     if (result == 1) {
@@ -1204,19 +1287,20 @@ static unsigned long long updateState(void) {
 
 // Path of the file with the last plan. Returns 0 if there is no place for it: it
 // must belong to this user, as root may have the home directory of another one.
-static int planPath(char* path, size_t size) {
+static int planPath(char* path, size_t size, const char* name) {
     const char* cache = getenv("XDG_CACHE_HOME");
     const char* home = getenv("HOME");
     struct stat st;
     int length = cache && cache[0] == '/' ? snprintf(path, size, "%s", cache)
                  : home && home[0] == '/' ? snprintf(path, size, "%s/.cache", home)
                                           : -1;
-    if (length <= 0 || (size_t)length + 32 > size) return 0;
+    if (length <= 0 || (size_t)length + strlen(name) + 32 > size) return 0;
     if (stat(path, &st) != 0 || st.st_uid != geteuid()) return 0;
     strcat(path, "/altpkg");
     mkdir(path, 0700);
     if (lstat(path, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != geteuid()) return 0;
-    strcat(path, "/updates");
+    strcat(path, "/");
+    strcat(path, name);
     return 1;
 }
 
@@ -1257,29 +1341,85 @@ static void writePlan(const char* path, unsigned long long state, const char* pl
     if (failed || rename(temporary, path) != 0) unlink(temporary);
 }
 
-// What emerge would do to update the system. This takes long, so the plan is kept
-// until something changes. Returns the exit code; the caller frees the plan.
-static int planUpdate(char** plan, int talk) {
+// Ask emerge for a plan. This takes long, so the answer is kept in a file until
+// something changes. With messages set, they are a part of it and the plan may have
+// failed. Returns the exit code; the caller frees the plan. Frees args.
+static int askEmerge(Args args, const char* name, int messages, int talk, char** plan) {
     char path[4096];
-    int stored = planPath(path, sizeof(path));
-    unsigned long long state = stored ? updateState() : 0;
-    if (stored && (*plan = readPlan(path, state))) return 0;
-
+    int stored = planPath(path, sizeof(path), name);
+    unsigned long long question = 0;
+    for (size_t i = 0; i < args.count; i++) addHash(&question, args.items[i], strlen(args.items[i]) + 1);
+    unsigned long long state = stored ? updateState() + question : 0;
+    if (stored && (*plan = readPlan(path, state))) {
+        freeArgs(&args);
+        return 0;
+    }
     if (talk) fprintf(stderr, "Asking emerge what it would update...\n");
-    Args args = ARGS("emerge", "--pretend", "--color=n", "--nospinner");
-    addWorldUpdate(&args);
-    int result = captureTied(args, 1, 1, plan);
+    int result = captureTied(args, messages ? 2 : 1, 1, plan);
     // Not if something has changed meanwhile
-    if (result == 0 && stored && updateState() == state) writePlan(path, state, *plan);
+    if ((result == 0 || (messages && result == 1)) && stored && updateState() + question == state) {
+        writePlan(path, state, *plan);
+    }
     return result;
 }
 
+// Find out which packages keep the held ones at their old version
+static void addHoldReasons(PackageList* list) {
+    Args atoms = {0}, args = ARGS("emerge", "--pretend", "--color=n", "--nospinner", "--update", "--oneshot");
+    for (size_t i = 0; i < list->count; i++) {
+        if (list->items[i].held) addInstalledSlots(&atoms, list->items[i].name);
+    }
+    if (atoms.count > 0) {
+        addAll(&args, &atoms);
+        char* text;
+        askEmerge(args, "held", 1, 0, &text);
+        addArg(&list->buffers, text);
+        Package* package = NULL;
+        for (char* line; (line = nextField(&text, '\n'));) {
+            // "a/b:0" starts a part about this package, which has lines like
+            // "    =a/b-1*:= required by (c/d-1:0/0::gentoo, installed) USE=..."
+            size_t length = strcspn(line, ": ");
+            if (line[length] == ':' && !strchr(line, ' ') && memchr(line, '/', length)) {
+                package = NULL;
+                for (size_t i = 0; i < list->count && !package; i++) {
+                    const char* name = list->items[i].name;
+                    if (list->items[i].held && strlen(name) == length && strncmp(name, line, length) == 0) {
+                        package = &list->items[i];
+                    }
+                }
+                continue;
+            }
+            char* by = package ? strstr(line, " required by (") : NULL;
+            if (!by) continue;
+            by += strlen(" required by (");
+            by[strcspn(by, ":, )")] = '\0';
+            const char* known = package->heldBy ? package->heldBy : "";
+            if (!*by || containsWord(known, by)) continue;
+            char* all = malloc(strlen(known) + strlen(by) + 2);
+            if (!all) {
+                fprintf(stderr, "Error: Out of memory.\n");
+                exit(1);
+            }
+            sprintf(all, "%s%s%s", known, *known ? " " : "", by);
+            addArg(&list->buffers, all);
+            package->heldBy = all;
+        }
+    } else {
+        freeArgs(&args);
+    }
+    for (size_t i = 0; i < atoms.count; i++) free((char*)atoms.items[i]);
+    freeArgs(&atoms);
+}
+
 // eix only compares versions. Keep the packages 'upgrade' would really update, as
-// emerge also skips versions that other packages do not accept.
-static void keepPlannedUpdates(PackageList* list, int talk) {
+// emerge also skips versions that other packages do not accept. With all set, those
+// stay in the list too, but marked as held.
+static void keepPlannedUpdates(PackageList* list, int all, int talk) {
     if (list->count == 0) return;
     char* text;
-    int result = planUpdate(&text, talk);
+    Args args = ARGS("emerge", "--pretend", "--color=n", "--nospinner");
+    addWorldUpdate(&args);
+    int result = askEmerge(args, "updates", 0, talk, &text);
     addArg(&list->buffers, text);
     if (result != 0) {
         fprintf(stderr, "Warning: emerge cannot plan the update, so some of these may be held back. "
@@ -1309,10 +1449,12 @@ static void keepPlannedUpdates(PackageList* list, int talk) {
             package.available = version;
             package.availableFrom = update->availableFrom;
         }
-        if (found) list->items[kept++] = package;
+        package.held = !found;
+        if (found || all) list->items[kept++] = package;
     }
     list->count = kept;
     freePackages(&planned);
+    if (all) addHoldReasons(list);
 }
 
 // search, info and list as JSON
@@ -1365,11 +1507,11 @@ static int gentooJson(CommandId id, const Options* opts) {
         }
     }
     freePackages(&binaries);
-    if (opts->upgradable) keepPlannedUpdates(&list, 0);
+    if (opts->upgradable) keepPlannedUpdates(&list, opts->all, 0);
     return printJson(&list, checkEix(result));
 }
 
-static int gentooListUpgradable(void) {
+static int gentooListUpgradable(const Options* opts) {
     if (requireTool("eix", "app-portage/eix") != 0) return 1;
     setenv("EIX_LIMIT", "0", 1);
     setenv("EIX_LIMIT_COMPACT", "0", 1);
@@ -1383,11 +1525,15 @@ static int gentooListUpgradable(void) {
     }
     result = checkEix(result);
     size_t newer = list.count;
-    keepPlannedUpdates(&list, 1);
-    if (list.count > 0) {
+    keepPlannedUpdates(&list, opts->all, 1);
+    size_t updates = 0;
+    for (size_t i = 0; i < list.count; i++) updates += !list.items[i].held;
+    if (updates > 0) {
         args = ARGS("eix", "-c");
-        for (size_t i = 0; i < list.count; i++) {
-            if (i > 0) addArg(&args, "-o");
+        for (size_t i = 0, first = 1; i < list.count; i++) {
+            if (list.items[i].held) continue;
+            if (!first) addArg(&args, "-o");
+            first = 0;
             addArg(&args, "-e");
             addArg(&args, list.items[i].name);
         }
@@ -1396,8 +1542,17 @@ static int gentooListUpgradable(void) {
         printf("No updates found.\n");
         if (result == 0) result = 1;
     }
-    if (newer > list.count) {
-        fprintf(stderr, "Newer versions that emerge does not install now: %zu\n", newer - list.count);
+    if (newer > updates && opts->all) {
+        printf("\nNewer versions that emerge does not install now:\n");
+        for (size_t i = 0; i < list.count; i++) {
+            const Package* package = &list.items[i];
+            if (!package->held) continue;
+            printf("  %s%s%s\n", package->name, package->heldBy ? ", held back by " : "",
+                   package->heldBy ? package->heldBy : "");
+        }
+    } else if (newer > updates) {
+        fprintf(stderr, "Newer versions that emerge does not install now: %zu. See: altpkg list -ua\n",
+                newer - updates);
     }
     freePackages(&list);
     return result;
@@ -1428,7 +1583,7 @@ static int gentooInfo(const Options* opts) {
 }
 
 static int gentooList(const Options* opts) {
-    if (opts->upgradable) return gentooListUpgradable();
+    if (opts->upgradable) return gentooListUpgradable(opts);
     if (commandExists("eix")) return runEix(ARGS("eix", "-I", "-c"));
     Args all = ARGS("*");
     int result = runEquery("list", &all);
@@ -1816,6 +1971,11 @@ static int runDebian(CommandId id, const Options* opts) {
         fprintf(stderr, "Error: Options -i and -d cannot be combined on Debian.\n");
         return 1;
     }
+    if (id == CMD_CONFIG) {
+        // dpkg asks about changed files right away
+        fprintf(stderr, "Error: 'config' is not supported on Debian.\n");
+        return 1;
+    }
     if (opts->json) return debianJson(id, opts);
     switch (id) {
         case CMD_INSTALL: return report("Install", runApt(ARGS("apt", "install"), opts));
@@ -1835,6 +1995,7 @@ static int runDebian(CommandId id, const Options* opts) {
         case CMD_FILES:   return runNames(ARGS("dpkg", "-L"), opts);
         case CMD_DEPENDS: return runNames(ARGS("apt-cache", "rdepends", "--installed"), opts);
         case CMD_CLEAN:   return cleanWith(debianClean, opts);
+        case CMD_CONFIG:  break;
         case CMD_OWNER:
             for (size_t i = 0; i < opts->names.count; i++) {
                 int code = debianOwner(opts->names.items[i]);
@@ -2001,15 +2162,18 @@ static void parseArchSearch(PackageList* list, char* text, const char* exact) {
 }
 
 // Lines of "name old -> new", with "[ignored]" if an upgrade would skip it
-static int archUpgradable(PackageList* list, const char* tool) {
+static int archUpgradable(PackageList* list, const char* tool, int all) {
     int result;
     char* text = captureFor(list, ARGS(tool, "-Qu", "--color", "never"), &result);
     for (char* line; (line = nextField(&text, '\n'));) {
-        if (strstr(line, "[ignored]")) continue;
+        int held = strstr(line, "[ignored]") != NULL;
+        if (held && !all) continue;
         char* version = strstr(line, " -> ");
         if (!version) continue;
         version += 4;
-        addPackage(list, nextField(&line, ' '))->available = nextField(&version, ' ');
+        Package* package = addPackage(list, nextField(&line, ' '));
+        package->available = nextField(&version, ' ');
+        package->held = held;
     }
     return result;
 }
@@ -2026,7 +2190,7 @@ static int archJson(CommandId id, const Options* opts) {
     setenv("LC_ALL", "C.UTF-8", 1);
 
     if (opts->upgradable) {
-        result = archUpgradable(&updates, tool);
+        result = archUpgradable(&updates, tool, opts->all);
         if (updates.count == 0) {
             freePackages(&updates);
             return printJson(&list, result);
@@ -2078,7 +2242,10 @@ static int archJson(CommandId id, const Options* opts) {
             list.items[i].available = found->available;
             list.items[i].repository = found->repository;
             const Package* update = findPackage(&updates, list.items[i].name);
-            if (update) list.items[i].available = update->available;
+            if (update) {
+                list.items[i].available = update->available;
+                list.items[i].held = update->held;
+            }
         }
         freePackages(&first);
     } else {
@@ -2107,6 +2274,26 @@ static int archJson(CommandId id, const Options* opts) {
     return result;
 }
 
+// pacman puts new versions of changed files next to them, as name.pacnew
+static int archConfig(const Options* opts) {
+    if (requireTool("pacdiff", "pacman-contrib") != 0) return 1;
+    if (!opts->pretend && !opts->json) return report("Config", runRoot(ARGS("pacdiff")));
+    PackageList list = {0};
+    int result;
+    char* text = captureFor(&list, ARGS("pacdiff", "--output"), &result);
+    for (char* line; (line = nextField(&text, '\n'));) {
+        char* end = strstr(line, ".pac");
+        if (line[0] != '/' || !end) continue;
+        char* file = strdup(line);
+        if (!file) continue;
+        addArg(&list.buffers, file);
+        file[end - line] = '\0';
+        addPackage(&list, file)->available = line;
+    }
+    sortPackages(&list);
+    return printPending(&list, opts->json);
+}
+
 static int archDepends(const Args* names) {
     if (requireTool("pactree", "pacman-contrib") != 0) return 1;
     int result = 0;
@@ -2132,6 +2319,7 @@ static int archClean(const Options* opts) {
 }
 
 static int runArch(CommandId id, const Options* opts) {
+    if (id == CMD_CONFIG) return archConfig(opts);
     if (opts->json) return archJson(id, opts);
     switch (id) {
         case CMD_INSTALL: return report("Install", runPacman("-S", opts, &opts->names));
@@ -2152,6 +2340,7 @@ static int runArch(CommandId id, const Options* opts) {
         case CMD_CLEAN:
             if (requireTool("paccache", "pacman-contrib") != 0) return 1;
             return cleanWith(archClean, opts);
+        case CMD_CONFIG:  return archConfig(opts);
     }
     return 1;
 }
@@ -2179,6 +2368,8 @@ static void printHelp(void) {
         "  depends <package>...   List installed packages that depend on a package\n"
         "  clean                  Delete downloaded packages, sources and build files that\n"
         "                         are no longer needed; shows them and asks first\n"
+        "  config                 Review new versions of configuration files (-p: only list\n"
+        "                         them), with dispatch-conf on Gentoo and pacdiff on Arch\n"
         "  distro                 Display the detected family: gentoo, debian or arch\n"
         "  version                Display the version of altpkg\n"
         "  help                   Display this help information\n"
@@ -2191,8 +2382,9 @@ static void printHelp(void) {
         "  -d, --description      Search descriptions too, always on for Debian and Arch (search)\n"
         "  -e, --exact            Match the exact name (search)\n"
         "  -u, --upgradable       Only packages with a newer version (list)\n"
+        "  -a, --all              With -u: also newer versions that are held back (list)\n"
         "  -j, --json             Print JSON for other programs (search, info, list,\n"
-        "                         overlay list)\n"
+        "                         config, overlay list)\n"
         "  --                     Pass everything after it to the package manager\n"
         "\n"
         "Gentoo only:\n"
@@ -2235,14 +2427,16 @@ static const Command COMMANDS[] = {
     {"upgrade", CMD_UPGRADE, 0, ANY, 1, "bBspy", "py"},
     {"search", CMD_SEARCH, 1, 1, 0, "idej", "idej"},
     {"info", CMD_INFO, 1, 1, 0, "j", "j"},
-    {"list", CMD_LIST, 0, 0, 0, "ju", "ju"},
+    {"list", CMD_LIST, 0, 0, 0, "jua", "jua"},
     {"files", CMD_FILES, 1, ANY, 0, "", ""},
     {"owner", CMD_OWNER, 1, ANY, 0, "", ""},
     {"depends", CMD_DEPENDS, 1, ANY, 0, "", ""},
     {"clean", CMD_CLEAN, 0, 0, 0, "kpy", "py"},
+    {"config", CMD_CONFIG, 0, 0, 0, "pj", "pj"},
 };
 
 static int runGentoo(CommandId id, const Options* opts) {
+    if (id == CMD_CONFIG) return gentooConfig(opts);
     if (opts->json) return gentooJson(id, opts);
     switch (id) {
         case CMD_INSTALL: return gentooInstall(opts);
@@ -2257,6 +2451,7 @@ static int runGentoo(CommandId id, const Options* opts) {
         case CMD_OWNER:   return runEquery("belongs", &opts->names);
         case CMD_DEPENDS: return runEquery("depends", &opts->names);
         case CMD_CLEAN:   return gentooCleanCommand(opts);
+        case CMD_CONFIG:  break;
     }
     return 1;
 }
@@ -2272,6 +2467,10 @@ static int runCommand(const Command* command, Distro distro, char** argv) {
     } else if (result == 0 && opts.names.count > command->max) {
         fprintf(stderr, "Error: Unexpected argument '%s' for '%s' command.\n",
                 opts.names.items[command->max], command->name);
+        result = 1;
+    }
+    if (result == 0 && opts.all && !opts.upgradable) {
+        fprintf(stderr, "Error: '-a' only works together with '-u'.\n");
         result = 1;
     }
     if (result == 0) {

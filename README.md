@@ -70,7 +70,7 @@ altpkg calls `sudo` or `doas` itself when a command needs root.
 | Gentoo | `app-eselect/eselect-repository` | `overlay` |
 | Gentoo | `app-admin/eclean-kernel` | `clean -k` |
 | Arch | `yay` | AUR support; used instead of pacman when installed |
-| Arch | `pacman-contrib` | `depends`, `clean` |
+| Arch | `pacman-contrib` | `depends`, `clean`, `config` |
 
 On Gentoo you can get everything at once:
 
@@ -97,20 +97,23 @@ altpkg update   # also builds the eix database
 | `owner <file>...` | `equery belongs` | `dpkg -S` | `pacman -Qo` |
 | `depends <package>...` | `equery depends` | `apt-cache rdepends` | `pactree -r` |
 | `clean` | `eclean-dist`, `eclean-pkg`, build files | `apt-get clean` | `paccache -r` |
+| `config` | `dispatch-conf` | – | `pacdiff` |
 
-`depends` lists installed packages that depend on the given one.
+`depends` lists installed packages that depend on the given one. `config` reviews new
+versions of configuration files you have changed; `config -p` only lists them.
 `altpkg help` lists every command and option.
 
 | Option | Works with | Effect |
 |---|---|---|
-| `-p`, `--pretend` | `install`, `remove`, `purge`, `upgrade`, `clean` | Only show what would happen, no root needed |
+| `-p`, `--pretend` | `install`, `remove`, `purge`, `upgrade`, `clean`, `config` | Only show what would happen, no root needed |
 | `-y`, `--yes` | `install`, `remove`, `purge`, `upgrade`, `clean` | Do not ask for confirmation |
 | `-1`, `--oneshot` | `install` | Install as a dependency, so `purge` can clean it up later |
 | `-i`, `--installed` | `search` | Only installed packages |
 | `-d`, `--description` | `search` | Search descriptions too (Debian and Arch always do) |
 | `-e`, `--exact` | `search` | Only the exact name |
 | `-u`, `--upgradable` | `list` | Only packages with a newer version, as of the last `update` |
-| `-j`, `--json` | `search`, `info`, `list` | Print JSON, see [Scripting](#scripting) |
+| `-a`, `--all` | `list -u` | Also newer versions that are held back, on Gentoo with the packages that need the old one |
+| `-j`, `--json` | `search`, `info`, `list`, `config` | Print JSON, see [Scripting](#scripting) |
 
 Good to know:
 
@@ -209,6 +212,8 @@ every distribution: an array of packages, also for `info`.
   only what `emerge -uDN @world` would update now, without versions held back by
   other packages. Asking `emerge` can take some time, so the answer is kept in
   `~/.cache/altpkg` until the packages, the repositories or the configuration change.
+- With `--all` too, held back packages have `"held": true` and `held_by`, a list of
+  the packages that need the old version. It is empty if that is not known.
 - Gentoo needs `app-portage/eix` for this, and for `--upgradable`.
 
 `altpkg overlay list --json` prints overlays (`-a`: all available):
@@ -220,6 +225,15 @@ every distribution: an array of packages, also for `info`.
 ```
 
 `disable` and `remove` need `-f` if `official` is `false`.
+
+`altpkg config --json` prints the waiting configuration files. It may miss some that
+only root can see:
+
+```json
+[
+  {"file": "/etc/foo.conf", "update": "/etc/._cfg0000_foo.conf"}
+]
+```
 
 `altpkg distro` prints `gentoo`, `debian` or `arch`.
 
