@@ -490,8 +490,10 @@ says "aur = yes"
 says "line 9: unknown setting"
 says "line 10: wrong value"
 says "root_command = doas"
-expect 1 "" install a
-says "'doas' not found"
+if [ "$(id -u)" != 0 ]; then  # root needs neither
+    expect 1 "" install a
+    says "'doas' not found"
+fi
 cp "$conf" "$work/before"
 for bad in packages packages= packages=x "packages=auto binary" keep_kernels=0 keep_kernels=21 keep_kernels=1x \
     keep_kernels=-1 keep_kernels=99999999999 =1 x=1 language=pl "aur=yes
