@@ -34,7 +34,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        image: [ "debian:stable", "debian:oldstable", "ubuntu:latest", "archlinux:latest" ]
+        image: [ "debian:stable", "ubuntu:latest", "archlinux:latest" ]
 
     steps:
     - uses: actions/checkout@v4

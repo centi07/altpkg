@@ -35,7 +35,7 @@ jobs:
 
     - name: Debian package
       run: |
-        docker run --rm -v "$PWD:/src" -w /src debian:oldstable sh -ec '
+        docker run --rm -v "$PWD:/src" -w /src debian:stable sh -ec '
           apt-get update -q
           apt-get install -qy --no-install-recommends gcc libc6-dev make dpkg-dev
           sh packaging/debian/build.sh "$1" dist' _ "$TARBALL"
@@ -47,7 +47,7 @@ jobs:
 
     - name: Install the packages
       run: |
-        for image in debian:oldstable debian:stable ubuntu:latest; do
+        for image in debian:stable ubuntu:latest; do
           docker run --rm -v "$PWD/dist:/dist:ro" "$image" sh -ec '
             apt-get update -q
             apt-get install -qy --no-install-recommends /dist/*.deb
