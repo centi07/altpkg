@@ -31,6 +31,7 @@ for arg in "$@"; do line="$line [$arg]"; done
 case $name in
     apt) echo "Listing..."; [ -n "$NOTHING" ] || echo "a/stable" ;;
     apt-cache) echo "a - b" ;;
+    yay) [ -n "$NOTHING" ] || printf 'extra/ab 1\n    not this\naur/a 2 (+1)\n    this one\n' ;;
 esac
 [ "$name" = "$FAIL" ] && exit "${FAIL_CODE:-1}"
 exit 0
@@ -235,6 +236,12 @@ if [ -n "$R" ]; then
     expect 0 "yay [-S] [a]" install a
     expect 0 "yay [-Syu]" upgrade
     expect 0 "yay [-Ss] [a]" search a
+    NOTHING=1 expect 1 "" search a
+    says "No matches found"
+    expect 0 "" search -e a
+    says "this one"
+    grep -q "not this" "$work/out" && { echo "FAIL: inexact match"; failed=$((failed + 1)); }
+    expect 1 "" search -e b
 else
     expect 0 "pacman [-S] [a]" install a
 fi

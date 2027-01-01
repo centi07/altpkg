@@ -779,12 +779,47 @@ static int archUpdate(void) {
     return result;
 }
 
+// Print only the "repo/name version" entries with exactly this name, each with
+// its indented description. Returns 0 if there were any.
+static int printExactMatches(char* output, const char* name) {
+    size_t len = strlen(name);
+    int found = 0, printing = 0;
+    for (char* line = strtok(output, "\n"); line; line = strtok(NULL, "\n")) {
+        if (line[0] != ' ') {
+            const char* slash = strchr(line, '/');
+            printing = slash && strncmp(slash + 1, name, len) == 0 && slash[1 + len] == ' ';
+            found |= printing;
+        }
+        if (printing) printf("%s\n", line);
+    }
+    return found ? 0 : 1;
+}
+
+// The AUR knows no regular expressions, and yay exits with 0 without matches
+static int yaySearch(const char* text, int exact) {
+    static char output[4 * 1024 * 1024];
+    int result = capture(ARGS("yay", "-Ss", text), output, sizeof(output));
+    int empty = output[strspn(output, " \n")] == '\0';
+    if (exact && !empty) {
+        result = printExactMatches(output, text);
+        empty = result != 0;
+    } else if (!empty || result != 0) {
+        return run(ARGS("yay", "-Ss", text));  // again, now with colors and errors
+    }
+    if (empty) {
+        printf("No matches found\n");
+        result = 1;
+    }
+    return result;
+}
+
 // Descriptions are always searched, pacman has no option to skip them
 static int archSearch(const Options* opts) {
     const char* text = opts->names.items[0];
+    if (!opts->installed && useYay()) return yaySearch(text, opts->exact);
+
     char* pattern = opts->exact ? wrapPattern("^", text, "$", 1) : wrapPattern("", text, "", 0);
-    int result = opts->installed ? run(ARGS("pacman", "-Qs", pattern))
-                                 : run(ARGS(useYay() ? "yay" : "pacman", "-Ss", pattern));
+    int result = run(ARGS("pacman", opts->installed ? "-Qs" : "-Ss", pattern));
     free(pattern);
     return result;
 }
