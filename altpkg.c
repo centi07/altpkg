@@ -2578,41 +2578,109 @@ static char* optionsForProposals(void) {
     return NULL;
 }
 
-// Read lines like "[ebuild   R   ~] category/name-1.2-r3:0/1::repository  USE=..."
+// A package that emerge would install
+typedef struct {
+    const char* name;
+    const char* version;
+    const char* repository;  // or NULL
+    const char* installed;   // the version that it replaces, or NULL
+    const char* action;
+    int binary;
+} Merge;
+
+// Read a line like "[ebuild   R   ~] category/name-1.2-r3:0/1::repository [1.1::gentoo] USE=..."
+// and change it. Returns 0 if it is another one.
+static int readMerge(Merge* merge, char* line) {
+    int binary = strncmp(line, "[binary ", 8) == 0;
+    char* end = strchr(line, ']');
+    if (!end || (!binary && strncmp(line, "[ebuild ", 8) != 0)) return 0;
+    *end++ = '\0';
+    const char* marks = line + 8;
+    char* atom = end + strspn(end, " ");
+    char* rest = atom + strcspn(atom, " ");
+    if (*rest) *rest++ = '\0';
+    rest += strspn(rest, " ");
+    char* repository = strstr(atom, "::");
+    if (repository) {
+        *repository = '\0';
+        repository += 2;
+    }
+    atom[strcspn(atom, ":")] = '\0';
+    // Binary packages also have the number of their build: name-1.2-r3-4
+    char* build = binary ? strrchr(atom, '-') : NULL;
+    if (build && build[1] && strspn(build + 1, "0123456789") == strlen(build + 1)) {
+        char* without = makeText("%.*s", (int)(build - atom), atom);
+        if (cutAtom(without)) *build = '\0';
+        free(without);
+    }
+    char* version = cutAtom(atom);
+    if (!version || !isPackageName(atom)) return 0;
+    merge->name = atom;
+    merge->version = version;
+    merge->repository = repository && isRepositoryName(repository) ? repository : NULL;
+    merge->action = strchr(marks, 'R')   ? "reinstall"
+                    : strchr(marks, 'D') ? "downgrade"
+                    : strchr(marks, 'U') ? "update"
+                                         : "new";
+    merge->installed = NULL;
+    if (*rest == '[' && strchr(marks, 'U')) {
+        rest[strcspn(rest, ":,]")] = '\0';
+        merge->installed = orNull(rest + 1);
+    }
+    merge->binary = binary;
+    return 1;
+}
+
 static void readMerges(ChangeList* list, const char* output) {
     char* text = makeText("%s", output);
     char* rest = text;
     for (char* line; (line = nextField(&rest, '\n'));) {
-        int binary = strncmp(line, "[binary ", 8) == 0;
-        char* end = strchr(line, ']');
-        if (!end || (!binary && strncmp(line, "[ebuild ", 8) != 0)) continue;
-        *end++ = '\0';
-        int rebuild = strchr(line + 8, 'R') != NULL;
-        char* atom = end + strspn(end, " ");
-        atom[strcspn(atom, " ")] = '\0';
-        char* repository = strstr(atom, "::");
-        if (repository) {
-            *repository = '\0';
-            repository += 2;
-        }
-        atom[strcspn(atom, ":")] = '\0';
-        // Binary packages also have the number of their build: name-1.2-r3-4
-        char* build = binary ? strrchr(atom, '-') : NULL;
-        if (build && build[1] && strspn(build + 1, "0123456789") == strlen(build + 1)) {
-            char* without = makeText("%.*s", (int)(build - atom), atom);
-            if (cutAtom(without)) *build = '\0';
-            free(without);
-        }
-        char* version = cutAtom(atom);
-        if (!version || !isPackageName(atom) || (!rebuild && !findChange(list, atom))) continue;
-        Change* change = changeFor(list, atom, version);
-        change->version = keepText(list, version);
-        if (repository && isRepositoryName(repository)) change->repository = keepText(list, repository);
+        Merge merge;
+        if (!readMerge(&merge, line)) continue;
+        const int rebuild = strcmp(merge.action, "reinstall") == 0;
+        if (!rebuild && !findChange(list, merge.name)) continue;
+        Change* change = changeFor(list, merge.name, merge.version);
+        change->version = keepText(list, merge.version);
+        if (merge.repository) change->repository = keepText(list, merge.repository);
         change->merged = 1;
         change->rebuild |= rebuild;
-        change->binary = binary;
+        change->binary = merge.binary;
     }
     free(text);
+}
+
+// install --pretend --json: everything that emerge would install, with the dependencies
+static int printPlan(const Options* opts) {
+    if (!opts->pretend) {
+        fprintf(stderr, "Error: '--json' for 'install' only works together with '--pretend'.\n");
+        return 1;
+    }
+    char* output;
+    Args args = ARGS("emerge", "--pretend", "--verbose", "--color=n", "--nospinner");
+    addSourceFlags(&args, opts->source);
+    if (opts->oneshot) addArg(&args, "--oneshot");
+    addAll(&args, &opts->names);
+    addAll(&args, &opts->extra);
+    const int result = captureAll(args, 2, &output);
+    if (result != 0) fprintf(stderr, "%s\nError: emerge cannot install this.\n", output);
+    int count = 0;
+    char* rest = output;
+    printf("[");
+    for (char* line; result == 0 && (line = nextField(&rest, '\n'));) {
+        Merge merge;
+        if (!readMerge(&merge, line)) continue;
+        printf("%s\n  {\"name\": ", count++ > 0 ? "," : "");
+        printJsonString(merge.name, strlen(merge.name));
+        printJsonField("version", merge.version);
+        printJsonField("repository", merge.repository);
+        printJsonField("action", merge.action);
+        printJsonField("installed", merge.installed);
+        printJsonField("source", merge.binary ? "binary" : "source");
+        printf("}");
+    }
+    printf("%s]\n", count > 0 ? "\n" : "");
+    free(output);
+    return result;
 }
 
 // Read which changes emerge proposes. Returns 1 if there are new ones, 0 if not, and -1
@@ -4068,7 +4136,8 @@ static void printHelp(void) {
         "  -u, --upgradable       Only packages with a newer version (list)\n"
         "  -a, --all              With -u: also newer versions that are held back (list)\n"
         "  -j, --json             Print JSON for other programs (search, info, list,\n"
-        "                         config, category, news, testing, use, overlay list)\n"
+        "                         config, category, news, testing, use, overlay list;\n"
+        "                         install with -p on Gentoo)\n"
         "  --                     Pass everything after it to the package manager\n"
         "\n"
         "Gentoo only:\n"
@@ -4120,7 +4189,7 @@ typedef struct {
 #define ANY ((size_t)-1)
 
 static const Command COMMANDS[] = {
-    {"install", CMD_INSTALL, 1, ANY, 1, "bBs1py", "1py"},
+    {"install", CMD_INSTALL, 1, ANY, 1, "bBs1pyj", "1py"},
     {"remove", CMD_REMOVE, 1, ANY, 1, "py", "py"},
     {"purge", CMD_PURGE, 0, ANY, 1, "py", "py"},
     {"update", CMD_UPDATE, 0, 0, 0, "", ""},
@@ -4141,6 +4210,7 @@ static const Command COMMANDS[] = {
 static int runGentoo(CommandId id, const Options* opts) {
     if (id == CMD_CONFIG) return gentooConfig(opts);
     if (id == CMD_TESTING || id == CMD_USE) return gentooNeeds(opts, id == CMD_USE);
+    if (opts->json && id == CMD_INSTALL) return printPlan(opts);
     if (opts->json || id == CMD_CATEGORY) return gentooJson(id, opts);
     switch (id) {
         case CMD_INSTALL: return gentooInstall(opts);

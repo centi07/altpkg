@@ -120,7 +120,7 @@ name the categories. They are groups of Gentoo categories or Debian sections.
 | `-e`, `--exact` | `search` | Only the exact name |
 | `-u`, `--upgradable` | `list` | Only packages with a newer version, as of the last `update` |
 | `-a`, `--all` | `list -u` | Also newer versions that are held back, on Gentoo with the packages that need the old one |
-| `-j`, `--json` | `search`, `info`, `list`, `config`, `category`, `news`, `testing` | Print JSON, see [Scripting](#scripting) |
+| `-j`, `--json` | `install -p` (Gentoo), `search`, `info`, `list`, `config`, `category`, `news`, `testing` | Print JSON, see [Scripting](#scripting) |
 
 Good to know:
 
@@ -347,6 +347,16 @@ Portage. It and `installed` are `null` for entries that are not for a single pac
 ```json
 [
   {"name": "net-libs/gnutls", "version": "3.8.13", "repository": "gentoo", "keyword": null, "use": "pkcs11 tools", "rebuild": true, "source": "source"}
+]
+```
+
+`altpkg install --pretend --json <package>` (Gentoo) prints everything that would be installed,
+also the dependencies. `action` is `new`, `update`, `downgrade` or `reinstall`, and `installed`
+the version that is replaced:
+
+```json
+[
+  {"name": "net-misc/spice-gtk", "version": "0.42", "repository": "gentoo", "action": "new", "installed": null, "source": "binary"}
 ]
 ```
 

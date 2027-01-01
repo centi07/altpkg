@@ -63,6 +63,8 @@ case "$name $*" in
         fi
         [ -z "$PROBLEM" ] || { printf '%s\n' "$PROBLEM"; exit 1; }
         printf '%s\n' "${MERGES-$NEEDS}"; exit 0 ;;
+    "emerge --pretend --verbose --color=n --nospinner "*" planned") printf '%s\n' "$MERGES" ;;
+    "emerge --pretend --verbose --color=n --nospinner planned") printf '%s\n' "$MERGES" ;;
     "portageq envvar CONFIG_PROTECT") printf '%s\n' "${PROTECT-/etc /usr/share/nope}"; exit 0 ;;
     "find "*._cfg*) exec "$(PATH=/usr/bin:/bin command -v find)" "$@" ;;
     "pacdiff --output") printf '/etc/b.conf.pacnew\n/etc/a.pacsave\n'; exit 0 ;;
@@ -904,6 +906,32 @@ respects "--jobs=4 --binpkg-respect-use=n" unset
 respects "--binpkg-respect-use n" unset
 respects "--binpkg-respect-user-patches=y" unset
 respects "" unset
+
+# what an installation would do
+export MERGES='[ebuild  N    ~] a/new-1.2-r3:0/1::guru  USE="x [y]" 5 KiB
+[binary     Ug   ] a/up-2-7:5::gentoo [1.9-r1:5::gentoo] USE="z" 1,024 KiB
+[ebuild     UD   ] a/down-1::gentoo [2::gentoo]
+[binary   Rg   ] a/again-3-r1-4::gentoo  USE="b"
+[ebuild  NS    ] a/slot-4:4::gentoo [3:3::gentoo] USE=""
+[blocks B      ] a/blocker ("a/blocker" is soft blocking a/new-1.2-r3)
+Total: 5 packages'
+expect 0 "emerge [--pretend] [--verbose] [--color=n] [--nospinner] [planned]" install -pj planned
+prints '  {"name": "a/new", "version": "1.2-r3", "repository": "guru", "action": "new", "installed": null, "source": "source"},
+  {"name": "a/up", "version": "2", "repository": "gentoo", "action": "update", "installed": "1.9-r1", "source": "binary"},
+  {"name": "a/down", "version": "1", "repository": "gentoo", "action": "downgrade", "installed": "2", "source": "source"},
+  {"name": "a/again", "version": "3-r1", "repository": "gentoo", "action": "reinstall", "installed": null, "source": "binary"},
+  {"name": "a/slot", "version": "4", "repository": "gentoo", "action": "new", "installed": null, "source": "source"}'
+expect 0 "emerge [--pretend] [--verbose] [--color=n] [--nospinner] [--getbinpkg] [--oneshot] [planned]" install -bpj1 planned
+FAIL=emerge FAIL_CODE=1 expect 1 "emerge [--pretend] [--verbose] [--color=n] [--nospinner] [planned]" install -pj planned
+says "emerge cannot install this"
+says_not '"name"'
+expect 1 "" install -j planned
+says "only works together with '--pretend'"
+ALTPKG_DISTRO=arch expect 1 "" install -pj planned
+says "only supported on Gentoo"
+unset MERGES
+# only removes what is named, without the question of emerge but with ours about the entries
+expect 0 "${R}emerge [--ask] [--verbose] [--depclean] [a] [b] [--ask=n]" remove a b -- --ask=n
 
 # entries of removed packages
 printf 'x/gone ~amd64\nx/gone-2 ~amd64\n~y/gone-1.2 ~amd64\na/one ~amd64\n' > "$keywords/packages"
