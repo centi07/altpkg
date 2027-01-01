@@ -129,8 +129,8 @@ package `bash-completion`.
 | `-e`, `--exact` | `search` | Only the exact name |
 | `-u`, `--upgradable` | `list` | Only packages with a newer version, as of the last `update` |
 | `-a`, `--all` | `list -u` | Also newer versions that are held back, on Gentoo with the packages that need the old one |
-| `-a`, `--all` | `history` (Gentoo) | Everything instead of the newest 50 entries |
-| `-j`, `--json` | `install -p` (Gentoo), `search`, `info`, `list`, `config`, `category`, `news`, `testing`, `use`, `history` | Print JSON, see [Scripting](#scripting) |
+| `-a`, `--all` | `history`, `logs` (Gentoo) | Everything instead of the newest 50 entries |
+| `-j`, `--json` | `install -p` (Gentoo), `search`, `info`, `list`, `config`, `category`, `news`, `testing`, `use`, `history`, `logs` | Print JSON, see [Scripting](#scripting) |
 
 Good to know:
 
@@ -292,6 +292,16 @@ at once, their times overlap.
 This comes from `/var/log/emerge.log`, which only root and members of the group `portage`
 may read. For others altpkg calls `sudo` or `doas`, except with `--json`.
 
+### Logs
+
+`logs` shows the messages of installations, like warnings and hints what to do next, the
+newest at the end. `logs gcc` shows only those of packages with `gcc` in their name.
+Portage collects them in `/var/log/portage/elog/summary.log`.
+
+If a build fails or is interrupted, its log stays until `altpkg clean` or the next build:
+`logs builds` lists these logs, and `logs show app-misc/jq-1.8.1` prints one. This may need
+root.
+
 ## Scripting
 
 altpkg returns the exit code of the package manager, and prints its own errors
@@ -396,6 +406,26 @@ newest first. `action` is `new`, `update`, `downgrade`, `reinstall` or `remove`,
 ```json
 [
   {"name": "dev-qt/qtbase", "version": "6.12.1", "action": "update", "replaced": "6.12.0", "source": "source", "time": 1798650240, "seconds": 848}
+]
+```
+
+`altpkg logs --json [package]` prints the newest 50 messages, or all of them with `-a`, the
+newest first. `level` is `error`, `warning`, `log`, `info` or `qa`:
+
+```json
+[
+  {"name": "sys-libs/glibc", "version": "2.44-r7", "time": "2026-12-31 14:31", "messages": [
+    {"level": "warning", "phase": "pretend", "text": "After upgrading glibc, please restart all running processes."}]}
+]
+```
+
+`altpkg logs builds --json` prints the logs of builds that did not finish. `failed` is
+`false` if there is no error in it, for example because the build was interrupted or is
+still running. `log` has at most the last 512 KiB, and `size` is the whole size in bytes:
+
+```json
+[
+  {"name": "app-misc/jq", "version": "1.8.1", "time": 1798650240, "failed": true, "size": 48211, "log": "…"}
 ]
 ```
 

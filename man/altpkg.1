@@ -124,6 +124,19 @@ The newest entries are at the end.
 A package is a part of a name, or exactly one as
 .IR category / name .
 .TP
+.BR logs " [\fIpackage\fR]"
+Show the messages of installations, like warnings and hints what to do next.
+The newest are at the end.
+.TP
+.B logs builds
+List the logs of builds that failed or were interrupted.
+They are there until
+.B altpkg clean
+or the next build of the package.
+.TP
+.BI "logs show" " category" / name \- version
+Show one of them.
+.TP
 .BR "news " [ list ]
 List the news of Gentoo.
 .TP
@@ -179,7 +192,7 @@ Only packages with a newer version, as of the last
 .TP
 .BR \-a ", " \-\-all
 Also versions that are held back (list \-u), all available overlays (overlay list), or the
-whole history (history).
+whole history (history) or all messages (logs).
 .TP
 .BR \-j ", " \-\-json
 Print JSON for other programs.
