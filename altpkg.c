@@ -75,7 +75,7 @@ static const OptionName OPTION_NAMES[] = {
     {'1', "oneshot"},   {'p', "pretend"},     {'y', "yes"},
     {'i', "installed"}, {'d', "description"}, {'e', "exact"},
     {'a', "all"},       {'f', "force"},
-    {'k', "kernels"},     {'j', "json"},
+    {'k', "kernels"},   {'K', "no-kernels"},  {'j', "json"},
     {'u', "upgradable"},
 };
 
@@ -123,6 +123,132 @@ static int containsWord(const char* text, const char* word) {
         text += current;
     }
     return 0;
+}
+
+// Path of a system file. ALTPKG_ROOT moves them elsewhere for the tests.
+static int systemPath(char* path, size_t size, const char* file) {
+    const char* root = getenv("ALTPKG_ROOT");
+    int length = snprintf(path, size, "%s%s", root ? root : "", file);
+    return length > 0 && (size_t)length < size;
+}
+
+/* ---------- settings ---------- */
+
+// The settings of altpkg, and those of altpkg-gui with "gui." in front
+typedef struct {
+    const char* name;
+    const char* choices;  // separated by spaces, or NULL for a number
+    int min, max;
+    const char* standard;
+} Setting;
+
+static const Setting SETTINGS[] = {
+    {"packages", "auto binary source", 0, 0, "auto"},
+    {"root_command", "auto sudo doas", 0, 0, "auto"},
+    {"clean_kernels", "yes no", 0, 0, "no"},
+    {"keep_kernels", NULL, 1, 20, "2"},
+    {"cache_hours", NULL, 0, 720, "24"},
+    {"aur", "yes no", 0, 0, "yes"},
+    {"gui.start_page", "installed search updates overlays cleaning", 0, 0, "installed"},
+    {"gui.check_on_start", "yes no", 0, 0, "yes"},
+    {"gui.watch_changes", "yes no", 0, 0, "yes"},
+    {"gui.show_held", "yes no", 0, 0, "yes"},
+    {"gui.config_reminder", "yes no", 0, 0, "yes"},
+    {"gui.close_terminal", "yes no", 0, 0, "no"},
+    {"gui.terminal_font_size", NULL, 0, 40, "0"},
+    {"gui.language", "auto en pl", 0, 0, "auto"},
+};
+#define SETTING_COUNT (sizeof(SETTINGS) / sizeof(SETTINGS[0]))
+
+static const char* const SETTING_FILES[] = {"/etc/altpkg/altpkg.conf", "/etc/altpkg/gui/gui.conf"};
+
+static char settingValues[SETTING_COUNT][32];  // empty: the default
+static char settingProblems[2048];
+
+static int settingFile(const Setting* setting) {
+    return strncmp(setting->name, "gui.", 4) == 0;
+}
+
+// The name as it is written in its file
+static const char* settingKey(const Setting* setting) {
+    return setting->name + (settingFile(setting) ? 4 : 0);
+}
+
+static const char* settingValue(const char* name) {
+    for (size_t i = 0; i < SETTING_COUNT; i++) {
+        if (strcmp(SETTINGS[i].name, name) != 0) continue;
+        return settingValues[i][0] ? settingValues[i] : SETTINGS[i].standard;
+    }
+    return "";
+}
+
+static int settingIs(const char* name, const char* value) {
+    return strcmp(settingValue(name), value) == 0;
+}
+
+static int isValidSetting(const Setting* setting, const char* value) {
+    size_t length = strlen(value);
+    if (setting->choices) return length > 0 && !strpbrk(value, " \t\n") && containsWord(setting->choices, value);
+    if (length == 0 || length > 4 || strspn(value, "0123456789") != length) return 0;
+    return atoi(value) >= setting->min && atoi(value) <= setting->max;
+}
+
+// Find the key and the value in a line like "key = value  # comment". Returns 0 for
+// a line without a setting, and -1 if it makes no sense.
+static int splitSetting(const char* line, size_t* key, size_t* keyLength, size_t* value, size_t* valueLength) {
+    size_t at = strspn(line, " \t\r\n");
+    if (line[at] == '\0' || line[at] == '#' || line[at] == ';') return 0;
+    *key = at;
+    *keyLength = strcspn(line + at, " \t\r\n=#");
+    at += *keyLength;
+    at += strspn(line + at, " \t");
+    if (*keyLength == 0 || line[at] != '=') return -1;
+    at++;
+    at += strspn(line + at, " \t");
+    *value = at;
+    size_t end = at;
+    while (line[end] && line[end] != '\n' && line[end] != '#') end++;
+    while (end > at && strchr(" \t\r", line[end - 1])) end--;
+    *valueLength = end - at;
+    return 1;
+}
+
+static void addProblem(const char* file, int number, const char* text) {
+    size_t used = strlen(settingProblems);
+    snprintf(settingProblems + used, sizeof(settingProblems) - used,
+             "Warning: %s, line %d: %s. Using the default.\n", file, number, text);
+}
+
+static void loadSettings(void) {
+    for (int file = 0; file < 2; file++) {
+        char path[4096], line[1024];
+        FILE* stream = systemPath(path, sizeof(path), SETTING_FILES[file]) ? fopen(path, "r") : NULL;
+        if (!stream) continue;
+        for (int number = 1; fgets(line, sizeof(line), stream); number++) {
+            size_t key, keyLength, value, valueLength;
+            int found = splitSetting(line, &key, &keyLength, &value, &valueLength);
+            if (found == 0) continue;
+            if (found < 0) {
+                addProblem(SETTING_FILES[file], number, "expected 'name = value'");
+                continue;
+            }
+            line[key + keyLength] = line[value + valueLength] = '\0';
+            size_t i = 0;
+            while (i < SETTING_COUNT &&
+                   (settingFile(&SETTINGS[i]) != file || strcmp(settingKey(&SETTINGS[i]), line + key) != 0)) {
+                i++;
+            }
+            if (i == SETTING_COUNT) {
+                addProblem(SETTING_FILES[file], number, "unknown setting");
+            } else if (!isValidSetting(&SETTINGS[i], line + value)) {
+                settingValues[i][0] = '\0';
+                addProblem(SETTING_FILES[file], number, "wrong value");
+            } else {
+                snprintf(settingValues[i], sizeof(settingValues[i]), "%s", line + value);
+            }
+        }
+        fclose(stream);
+    }
 }
 
 /* ---------- running programs ---------- */
@@ -205,6 +331,14 @@ static int asRoot(Args* args) {
     if (geteuid() == 0) return 0;
 
     const char* prefix = commandExists("sudo") ? "sudo" : commandExists("doas") ? "doas" : NULL;
+    if (!settingIs("root_command", "auto")) {
+        prefix = settingValue("root_command");
+        if (!commandExists(prefix)) {
+            fprintf(stderr, "Error: '%s' not found. It is set as root_command in %s.\n", prefix, SETTING_FILES[0]);
+            freeArgs(args);
+            return 1;
+        }
+    }
     if (!prefix) {
         fprintf(stderr,
                 "Error: '%s' needs root, but neither 'sudo' nor 'doas' is available. "
@@ -364,6 +498,7 @@ static void applyOption(Options* opts, char letter) {
         case 'a': opts->all = 1; break;
         case 'f': opts->force = 1; break;
         case 'k': opts->kernels = 1; break;
+        case 'K': opts->kernels = -1; break;
         case 'j': opts->json = 1; break;
         case 'u': opts->upgradable = 1; break;
     }
@@ -743,13 +878,6 @@ static int gentooInstall(const Options* opts) {
     return report("Install", runEmerge(opts, args));
 }
 
-// Path of a system file. ALTPKG_ROOT moves them elsewhere for the tests.
-static int systemPath(char* path, size_t size, const char* file) {
-    const char* root = getenv("ALTPKG_ROOT");
-    int length = snprintf(path, size, "%s%s", root ? root : "", file);
-    return length > 0 && (size_t)length < size;
-}
-
 // Add "category/name:slot" for every installed slot of a package, as emerge would
 // otherwise go to the highest slot. The caller frees the strings in atoms.
 // Returns 0 if the package is installed.
@@ -1027,7 +1155,7 @@ static int gentooClean(const Options* opts) {
         // Needs root even for a preview; keeps the running kernel
         printPart(opts, ++part, parts, "Old kernels");
         if (opts->brief) printf("\n");
-        Args args = ARGS("eclean-kernel", "--num", "2");
+        Args args = ARGS("eclean-kernel", "--num", settingValue("keep_kernels"));
         if (opts->pretend) addArg(&args, "--pretend");
         result = runRoot(args);
     }
@@ -1171,7 +1299,8 @@ static void readBinaryIndex(PackageList* list, const char* path) {
 }
 
 // Binary packages emerge can use, sorted. Empty if it is not set up to use them.
-static void gentooBinaries(PackageList* list) {
+static void gentooBinaries(PackageList* list, PackageSource source) {
+    if (source == SOURCE_BUILD) return;
     char settings[16384], path[4096];
     if (capture(ARGS("portageq", "envvar", "FEATURES", "EMERGE_DEFAULT_OPTS", "PKGDIR"), settings,
                 sizeof(settings)) != 0) {
@@ -1182,7 +1311,7 @@ static void gentooBinaries(PackageList* list) {
     const char* options = nextField(&rest, '\n');
     const char* pkgdir = nextField(&rest, '\n');
     static const char* const OPTIONS[] = {"--getbinpkg", "--getbinpkg=y", "--getbinpkgonly", "-g", "-G"};
-    int remote = containsWord(features, "getbinpkg");
+    int remote = source == SOURCE_BIN || containsWord(features, "getbinpkg");
     for (size_t i = 0; options && i < sizeof(OPTIONS) / sizeof(OPTIONS[0]); i++) {
         remote |= containsWord(options, OPTIONS[i]);
     }
@@ -1288,6 +1417,7 @@ static unsigned long long updateState(void) {
 // Path of the file with the last plan. Returns 0 if there is no place for it: it
 // must belong to this user, as root may have the home directory of another one.
 static int planPath(char* path, size_t size, const char* name) {
+    if (settingIs("cache_hours", "0")) return 0;
     const char* cache = getenv("XDG_CACHE_HOME");
     const char* home = getenv("HOME");
     struct stat st;
@@ -1304,12 +1434,12 @@ static int planPath(char* path, size_t size, const char* name) {
     return 1;
 }
 
-// The stored plan, or NULL if anything has changed since. It also expires after a
-// day, for changes nobody told us about. The caller frees it.
+// The stored plan, or NULL if anything has changed since. It also expires after
+// some time, for changes nobody told us about. The caller frees it.
 static char* readPlan(const char* path, unsigned long long state) {
     struct stat st;
     time_t now = time(NULL);
-    if (stat(path, &st) != 0 || st.st_mtime > now || now - st.st_mtime > 24 * 60 * 60) return NULL;
+    if (stat(path, &st) != 0 || st.st_mtime > now || now - st.st_mtime > atoi(settingValue("cache_hours")) * 60 * 60) return NULL;
     FILE* stream = fopen(path, "r");
     if (!stream) return NULL;
     unsigned long long stored;
@@ -1364,8 +1494,11 @@ static int askEmerge(Args args, const char* name, int messages, int talk, char**
 }
 
 // Find out which packages keep the held ones at their old version
-static void addHoldReasons(PackageList* list) {
-    Args atoms = {0}, args = ARGS("emerge", "--pretend", "--color=n", "--nospinner", "--update", "--oneshot");
+static void addHoldReasons(PackageList* list, PackageSource source) {
+    Args atoms = {0}, args = ARGS("emerge", "--pretend", "--color=n", "--nospinner");
+    addSourceFlags(&args, source);
+    addArg(&args, "--update");
+    addArg(&args, "--oneshot");
     for (size_t i = 0; i < list->count; i++) {
         if (list->items[i].held) addInstalledSlots(&atoms, list->items[i].name);
     }
@@ -1414,10 +1547,11 @@ static void addHoldReasons(PackageList* list) {
 // eix only compares versions. Keep the packages 'upgrade' would really update, as
 // emerge also skips versions that other packages do not accept. With all set, those
 // stay in the list too, but marked as held.
-static void keepPlannedUpdates(PackageList* list, int all, int talk) {
+static void keepPlannedUpdates(PackageList* list, const Options* opts, int talk) {
     if (list->count == 0) return;
     char* text;
     Args args = ARGS("emerge", "--pretend", "--color=n", "--nospinner");
+    addSourceFlags(&args, opts->source);
     addWorldUpdate(&args);
     int result = askEmerge(args, "updates", 0, talk, &text);
     addArg(&list->buffers, text);
@@ -1450,11 +1584,11 @@ static void keepPlannedUpdates(PackageList* list, int all, int talk) {
             package.availableFrom = update->availableFrom;
         }
         package.held = !found;
-        if (found || all) list->items[kept++] = package;
+        if (found || opts->all) list->items[kept++] = package;
     }
     list->count = kept;
     freePackages(&planned);
-    if (all) addHoldReasons(list);
+    if (opts->all) addHoldReasons(list, opts->source);
 }
 
 // search, info and list as JSON
@@ -1488,7 +1622,7 @@ static int gentooJson(CommandId id, const Options* opts) {
     PackageList list = {0}, binaries = {0};
     int result;
     char* text = captureFor(&list, args, &result);
-    if (*text) gentooBinaries(&binaries);
+    if (*text) gentooBinaries(&binaries, opts->source);
     for (char* line; (line = nextField(&text, '\n'));) {
         if (!strchr(line, '\t')) continue;
         Package* package = addPackage(&list, nextField(&line, '\t'));
@@ -1507,7 +1641,7 @@ static int gentooJson(CommandId id, const Options* opts) {
         }
     }
     freePackages(&binaries);
-    if (opts->upgradable) keepPlannedUpdates(&list, opts->all, 0);
+    if (opts->upgradable) keepPlannedUpdates(&list, opts, 0);
     return printJson(&list, checkEix(result));
 }
 
@@ -1525,7 +1659,7 @@ static int gentooListUpgradable(const Options* opts) {
     }
     result = checkEix(result);
     size_t newer = list.count;
-    keepPlannedUpdates(&list, opts->all, 1);
+    keepPlannedUpdates(&list, opts, 1);
     size_t updates = 0;
     for (size_t i = 0; i < list.count; i++) updates += !list.items[i].held;
     if (updates > 0) {
@@ -2010,7 +2144,7 @@ static int runDebian(CommandId id, const Options* opts) {
 
 // yay calls sudo on its own and must not run as root
 static int useYay(void) {
-    return geteuid() != 0 && commandExists("yay");
+    return geteuid() != 0 && settingIs("aur", "yes") && commandExists("yay");
 }
 
 // Printing the transaction works without root, but only for repository packages
@@ -2345,6 +2479,157 @@ static int runArch(CommandId id, const Options* opts) {
     return 1;
 }
 
+/* ---------- settings command ---------- */
+
+static int printSettings(int json) {
+    fputs(settingProblems, stderr);
+    if (json) printf("[");
+    for (size_t i = 0; i < SETTING_COUNT; i++) {
+        const Setting* setting = &SETTINGS[i];
+        const char* value = settingValue(setting->name);
+        if (json) {
+            printf("%s\n  {\"name\": ", i > 0 ? "," : "");
+            printJsonString(setting->name, strlen(setting->name));
+            printJsonField("value", value);
+            printJsonField("default", setting->standard);
+            if (setting->choices) {
+                printf(", \"choices\": ");
+                printJsonWords(setting->choices);
+            } else {
+                printf(", \"min\": %d, \"max\": %d", setting->min, setting->max);
+            }
+            printf("}");
+            continue;
+        }
+        if (i == 0 || settingFile(setting) != settingFile(setting - 1)) {
+            printf("%s# %s\n", i > 0 ? "\n" : "", SETTING_FILES[settingFile(setting)]);
+        }
+        printf("%s = %s  (", setting->name, value);
+        if (setting->choices) {
+            printf("%s)\n", setting->choices);
+        } else {
+            printf("%d to %d)\n", setting->min, setting->max);
+        }
+    }
+    if (json) printf("\n]\n");
+    return 0;
+}
+
+// Put the new values into one of the files. All other lines stay as they are, and
+// the file is replaced at once, so that nobody sees half of it.
+static int writeSettings(int file, char values[][32]) {
+    char path[4096], temporary[4128], line[1024];
+    if (!systemPath(path, sizeof(path), SETTING_FILES[file])) return 1;
+    umask(022);  // everybody may read the settings
+    for (char* p = path + strlen(path) - strlen(SETTING_FILES[file]) + 1; (p = strchr(p, '/')); p++) {
+        *p = '\0';
+        mkdir(path, 0755);  // may exist
+        *p = '/';
+    }
+    snprintf(temporary, sizeof(temporary), "%s.XXXXXX", path);
+    int fd = mkstemp(temporary);
+    FILE* out = fd >= 0 ? fdopen(fd, "w") : NULL;
+    if (!out) {
+        fprintf(stderr, "Error: Cannot write %s: %s\n", SETTING_FILES[file], strerror(errno));
+        if (fd >= 0) {
+            close(fd);
+            unlink(temporary);
+        }
+        return 1;
+    }
+    FILE* in = fopen(path, "r");
+    int written[SETTING_COUNT] = {0}, complete = 1;
+    while (in && fgets(line, sizeof(line), in)) {
+        size_t key, keyLength, value, valueLength, i = SETTING_COUNT;
+        // The rest of a very long line is only copied
+        if (complete && splitSetting(line, &key, &keyLength, &value, &valueLength) > 0) {
+            for (i = 0; i < SETTING_COUNT; i++) {
+                const char* name = settingKey(&SETTINGS[i]);
+                if (values[i][0] && settingFile(&SETTINGS[i]) == file && strlen(name) == keyLength &&
+                    strncmp(name, line + key, keyLength) == 0) {
+                    break;
+                }
+            }
+        }
+        if (i < SETTING_COUNT) {
+            fprintf(out, "%.*s%s%s", (int)value, line, values[i], line + value + valueLength);
+            written[i] = 1;
+        } else {
+            fputs(line, out);
+        }
+        complete = strchr(line, '\n') != NULL;
+    }
+    int failed = in && ferror(in);
+    if (in) fclose(in);
+    if (!complete) fputc('\n', out);
+    for (size_t i = 0; i < SETTING_COUNT; i++) {
+        if (values[i][0] && settingFile(&SETTINGS[i]) == file && !written[i]) {
+            fprintf(out, "%s = %s\n", settingKey(&SETTINGS[i]), values[i]);
+        }
+    }
+    failed |= fflush(out) != 0 || fchmod(fd, 0644) != 0;
+    failed |= fclose(out) != 0;
+    if (failed || rename(temporary, path) != 0) {
+        fprintf(stderr, "Error: Cannot write %s: %s\n", SETTING_FILES[file], strerror(errno));
+        unlink(temporary);
+        return 1;
+    }
+    return 0;
+}
+
+// settings, settings --json and settings set name=value... The last one runs itself
+// again as root with 'apply'; altpkg-gui calls that one through pkexec.
+static int settingsCommand(char** argv) {
+    if (!argv[0]) return printSettings(0);
+    if (strcmp(argv[0], "--json") == 0 || strcmp(argv[0], "-j") == 0) {
+        if (!argv[1]) return printSettings(1);
+    }
+    int apply = strcmp(argv[0], "apply") == 0;
+    if ((!apply && strcmp(argv[0], "set") != 0) || !argv[1]) {
+        fprintf(stderr, "Error: Use 'settings', 'settings --json' or 'settings set <name>=<value>...'.\n");
+        return 1;
+    }
+    char values[SETTING_COUNT][32] = {{0}};
+    int files[2] = {0};
+    for (char** arg = argv + 1; *arg; arg++) {
+        size_t length = strcspn(*arg, "="), i = 0;
+        while (i < SETTING_COUNT &&
+               (strlen(SETTINGS[i].name) != length || strncmp(SETTINGS[i].name, *arg, length) != 0)) {
+            i++;
+        }
+        if (i == SETTING_COUNT || (*arg)[length] != '=') {
+            fprintf(stderr, "Error: Unknown setting '%s'. See: altpkg settings\n", *arg);
+            return 1;
+        }
+        const char* value = *arg + length + 1;
+        if (!isValidSetting(&SETTINGS[i], value)) {
+            fprintf(stderr, "Error: '%s' cannot be '%s'. ", SETTINGS[i].name, value);
+            if (SETTINGS[i].choices) {
+                fprintf(stderr, "Choose one of: %s\n", SETTINGS[i].choices);
+            } else {
+                fprintf(stderr, "Choose a number from %d to %d.\n", SETTINGS[i].min, SETTINGS[i].max);
+            }
+            return 1;
+        }
+        snprintf(values[i], sizeof(values[i]), "%s", value);
+        files[settingFile(&SETTINGS[i])] = 1;
+    }
+    if (!apply && geteuid() != 0) {
+        char self[4096];
+        ssize_t length = readlink("/proc/self/exe", self, sizeof(self) - 1);
+        if (length <= 0) return 1;
+        self[length] = '\0';
+        Args args = ARGS(self, "settings", "apply");
+        for (char** arg = argv + 1; *arg; arg++) addArg(&args, *arg);
+        return runRoot(args);
+    }
+    int result = 0;
+    for (int file = 0; file < 2; file++) {
+        if (files[file]) result |= writeSettings(file, values);
+    }
+    return result;
+}
+
 /* ---------- commands ---------- */
 
 static void printHelp(void) {
@@ -2370,6 +2655,9 @@ static void printHelp(void) {
         "                         are no longer needed; shows them and asks first\n"
         "  config                 Review new versions of configuration files (-p: only list\n"
         "                         them), with dispatch-conf on Gentoo and pacdiff on Arch\n"
+        "  settings               List the settings, which are in /etc/altpkg (-j: as JSON)\n"
+        "  settings set <name>=<value>...\n"
+        "                         Change settings\n"
         "  distro                 Display the detected family: gentoo, debian or arch\n"
         "  version                Display the version of altpkg\n"
         "  help                   Display this help information\n"
@@ -2392,6 +2680,7 @@ static void printHelp(void) {
         "  -B, --bin-only         Use only binary packages (install, upgrade)\n"
         "  -s, --source           Always build from source (install, upgrade)\n"
         "  -k, --kernels          Also delete old kernels, keep the newest two (clean)\n"
+        "  -K, --no-kernels       Keep them, even if the settings say otherwise (clean)\n"
         "  overlay list [-a]      List enabled (-a: all available) overlays\n"
         "  overlay enable <name>...\n"
         "                         Enable and sync overlays from the official list\n"
@@ -2431,7 +2720,7 @@ static const Command COMMANDS[] = {
     {"files", CMD_FILES, 1, ANY, 0, "", ""},
     {"owner", CMD_OWNER, 1, ANY, 0, "", ""},
     {"depends", CMD_DEPENDS, 1, ANY, 0, "", ""},
-    {"clean", CMD_CLEAN, 0, 0, 0, "kpy", "py"},
+    {"clean", CMD_CLEAN, 0, 0, 0, "kKpy", "py"},
     {"config", CMD_CONFIG, 0, 0, 0, "pj", "pj"},
 };
 
@@ -2469,6 +2758,15 @@ static int runCommand(const Command* command, Distro distro, char** argv) {
                 opts.names.items[command->max], command->name);
         result = 1;
     }
+    if (!opts.json) fputs(settingProblems, stderr);
+    if (distro == DISTRO_GENTOO && opts.source == SOURCE_DEFAULT) {
+        opts.source = settingIs("packages", "binary")   ? SOURCE_BIN
+                      : settingIs("packages", "source") ? SOURCE_BUILD
+                                                        : SOURCE_DEFAULT;
+    }
+    if (distro == DISTRO_GENTOO && command->id == CMD_CLEAN) {
+        opts.kernels = opts.kernels > 0 || (opts.kernels == 0 && settingIs("clean_kernels", "yes"));
+    }
     if (result == 0 && opts.all && !opts.upgradable) {
         fprintf(stderr, "Error: '-a' only works together with '-u'.\n");
         result = 1;
@@ -2502,6 +2800,9 @@ int main(int argc, char* argv[]) {
         printf("altpkg %s\n", VERSION);
         return 0;
     }
+
+    loadSettings();
+    if (strcmp(cmd, "settings") == 0) return settingsCommand(argv + 2);
 
     Distro distro = detectDistro();
     if (distro == DISTRO_UNKNOWN) {

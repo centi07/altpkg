@@ -45,6 +45,8 @@ case "$name $*" in
     "portageq envvar CONFIG_PROTECT") printf '%s\n' "${PROTECT-/etc /usr/share/nope}"; exit 0 ;;
     "find "*._cfg*) exec "$(PATH=/usr/bin:/bin command -v find)" "$@" ;;
     "pacdiff --output") printf '/etc/b.conf.pacnew\n/etc/a.pacsave\n'; exit 0 ;;
+    "emerge --pretend --color=n --nospinner --getbinpkg --update --deep --newuse @world")
+        echo "[binary     U  ] a/b-2 [1]"; exit 0 ;;
     "eix --nocolor --pure-packages --only-names -u") printf "$NEWER" ;;
     "du -sh "*) printf '8,0K\t%s\n' "$3" ;;
     "eclean-dist --deep") printf '%s\n' ">>> Cleaning distfiles..." " [   19.5 K ] a.tar.gz" " ===========" \
@@ -394,6 +396,19 @@ plans 2 "failed plans"
 kept "" 1 ""
 kept "" 1 ""
 plans 1 "a plan without updates"
+mkdir -p "$work/root/etc/altpkg"
+echo "cache_hours = 0" > "$work/root/etc/altpkg/altpkg.conf"
+kept
+kept
+plans 2 "cache_hours = 0"
+echo "cache_hours = 72" > "$work/root/etc/altpkg/altpkg.conf"
+kept "" 1 ""
+plans 0 "the plan from before"
+touch -d "2 days ago" "$work/cache/altpkg/updates"
+kept "" 1 ""
+plans 0 "a plan that is old, but not too old"
+touch "$work/cache/altpkg/updates"
+rm -r "$work/root/etc/altpkg"
 for i in 1 2; do
     NEWER='a/c\n' PLANS=$work/plans XDG_CACHE_HOME=$work/cache EIX_DB=$work/eix.db expect 1 "$names" list -ua
     says "  a/c, held back by x/y-3.1-r2 x/w-1"
@@ -450,6 +465,78 @@ expect 1 "" overlay nope
 NO_MODULE=1 expect 1 "" overlay list
 says "app-eselect/eselect-repository"
 
+# settings
+conf=$work/root/etc/altpkg/altpkg.conf gui=$work/root/etc/altpkg/gui/gui.conf
+expect 0 "" settings
+says "keep_kernels = 2  (1 to 20)"
+says "gui.language = auto  (auto en pl)"
+mkdir -p "$work/root/etc/altpkg"
+cp "$(dirname "$0")/../data/altpkg.conf" "$conf"
+cp "$work/out" "$work/defaults"
+expect 0 "" settings  # the file we install has the defaults and no mistakes
+count=$((count + 1))
+cmp "$work/out" "$work/defaults" || failed=$((failed + 1))
+count=$((count + 1))
+for name in packages root_command clean_kernels keep_kernels cache_hours aur; do
+    grep -q "^$name = " "$conf" || { failed=$((failed + 1)); echo "FAIL: $name is not in altpkg.conf"; }
+done
+printf '# mine\n\n packages=binary   # why\nkeep_kernels = 5\nkeep_kernels = 3\n;x\nnonsense\naur = maybe\nfoo = 1\ncache_hours = 721\nroot_command = doas' > "$conf"
+expect 0 "" settings
+says "packages = binary"
+says "keep_kernels = 3 "
+says "altpkg.conf, line 7: expected"
+says "line 8: wrong value"
+says "aur = yes"
+says "line 9: unknown setting"
+says "line 10: wrong value"
+says "root_command = doas"
+expect 1 "" install a
+says "'doas' not found"
+cp "$conf" "$work/before"
+for bad in packages packages= packages=x "packages=auto binary" keep_kernels=0 keep_kernels=21 keep_kernels=1x \
+    keep_kernels=-1 keep_kernels=99999999999 =1 x=1 language=pl "aur=yes
+x" gui.language=de; do
+    expect 1 "" settings apply aur=no "$bad"
+done
+expect 1 "" settings set
+expect 1 "" settings nope
+expect 1 "" settings --json x
+count=$((count + 1))
+cmp "$conf" "$work/before" || failed=$((failed + 1))
+mask=$(umask); umask 077
+expect 0 "" settings apply packages=source keep_kernels=7 gui.language=pl gui.show_held=no
+umask "$mask"
+count=$((count + 1))
+[ "$(stat -c %a "$work/root/etc/altpkg/gui")" = 755 ] || { failed=$((failed + 1)); echo "FAIL: only root can read the settings"; }
+count=$((count + 1))
+printf '# mine\n\n packages=source   # why\nkeep_kernels = 7\nkeep_kernels = 7\n;x\nnonsense\naur = maybe\nfoo = 1\ncache_hours = 721\nroot_command = doas\n' > "$work/wanted"
+cmp "$conf" "$work/wanted" || failed=$((failed + 1))
+count=$((count + 1))
+printf 'show_held = no\nlanguage = pl\n' | cmp - "$gui" || failed=$((failed + 1))
+count=$((count + 1))
+[ "$(ls -A "$work/root/etc/altpkg" "$work/root/etc/altpkg/gui" | grep -c XXX)$(stat -c %a "$conf" "$gui" | tr -d '\n')" = 0644644 ] \
+    || { failed=$((failed + 1)); echo "FAIL: files of the settings"; }
+JSON=1 expect 0 "" settings --json
+says '{"name": "packages", "value": "source", "default": "auto", "choices": ["auto", "binary", "source"]},'
+says '{"name": "keep_kernels", "value": "7", "default": "2", "min": 1, "max": 20},'
+says '{"name": "gui.language", "value": "pl", "default": "auto"'
+# 'set' goes through sudo
+printf 'root_command = sudo\n' > "$conf"
+expect 0 "" settings set aur=no
+count=$((count + 1))
+printf 'root_command = sudo\naur = no\n' | cmp - "$conf" || failed=$((failed + 1))
+
+printf 'packages = source\n' > "$conf"
+expect 0 "${R}emerge [--ask] [--verbose] [--getbinpkg=n] [--usepkg=n] [a]" install a
+expect 0 "${R}emerge [--ask] [--verbose] [--getbinpkg] [a]" install -b a
+printf 'packages = binary\n' > "$conf"
+expect 0 "${R}emerge [--ask] [--verbose] [--getbinpkg] [--update] [--deep] [--newuse] [@world]" upgrade
+expect 0 "${R}emerge [--ask] [--verbose] [--getbinpkg=n] [--usepkg=n] [a]" install -s a
+# the plan uses the same flags
+JSON=1 NEWER='a/b\n' expect 0 "$updates" list -ju
+says '"name": "a/b"'
+rm -r "$work/root/etc/altpkg"
+
 # configuration files
 expect 1 "" config -p
 says "No configuration files are waiting."
@@ -479,6 +566,12 @@ PGREP=0 expect 0 "$preview" clean -p
 expect 0 "$preview$nl${R}eclean-kernel [--num] [2] [--pretend]" clean -pk
 expect 0 "$cleaned" clean -y
 expect 0 "$cleaned$nl${R}eclean-kernel [--num] [2]" clean -y --kernels
+mkdir -p "$work/root/etc/altpkg"
+printf 'clean_kernels = yes\nkeep_kernels = 4\n' > "$work/root/etc/altpkg/altpkg.conf"
+expect 0 "$cleaned$nl${R}eclean-kernel [--num] [4]" clean -y
+expect 0 "$cleaned" clean -y --no-kernels
+rm -r "$work/root/etc/altpkg"
+expect 0 "$cleaned" clean -yK
 expect 1 "$preview" clean < /dev/null
 says "Nothing was deleted"
 echo n > "$work/no"; echo y > "$work/yes"; echo > "$work/enter"
@@ -695,6 +788,10 @@ unset JSON
 cp "$work/stub" "$work/bin/yay"
 if [ -n "$R" ]; then
     expect 0 "yay [-S] [a]" install a
+    mkdir -p "$work/root/etc/altpkg"
+    echo "aur = no" > "$work/root/etc/altpkg/altpkg.conf"
+    expect 0 "${R}pacman [-S] [a]" install a
+    rm -r "$work/root/etc/altpkg"
     expect 0 "yay [-Syu]" upgrade
     expect 0 "yay [-Ss] [a]" search a
     NOTHING=1 expect 1 "" search a

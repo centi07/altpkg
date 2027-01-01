@@ -4,7 +4,11 @@ WARNINGS = -std=c99 -Wall -Wextra
 SRC = altpkg.c
 EXEC = altpkg
 PREFIX ?= /usr
+SYSCONFDIR ?= /etc
 BINDIR = $(DESTDIR)$(PREFIX)/bin
+CONFDIR = $(DESTDIR)$(SYSCONFDIR)/altpkg
+POLICYDIR = $(DESTDIR)$(PREFIX)/share/polkit-1/actions
+POLICY = io.github.centi07.altpkg.policy
 
 all: $(EXEC)
 
@@ -17,9 +21,14 @@ check: $(EXEC)
 install: $(EXEC)
 	install -d $(BINDIR)
 	install -m 755 $(EXEC) $(BINDIR)/$(EXEC)
+	install -d $(POLICYDIR)
+	sed 's|@BINDIR@|$(PREFIX)/bin|' data/$(POLICY) > $(POLICYDIR)/$(POLICY)
+	chmod 644 $(POLICYDIR)/$(POLICY)
+	install -d $(CONFDIR)
+	[ -e $(CONFDIR)/altpkg.conf ] || install -m 644 data/altpkg.conf $(CONFDIR)/altpkg.conf
 
 uninstall:
-	rm -f $(BINDIR)/$(EXEC)
+	rm -f $(BINDIR)/$(EXEC) $(POLICYDIR)/$(POLICY)
 
 clean:
 	rm -f $(EXEC)

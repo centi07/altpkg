@@ -134,6 +134,24 @@ Everything after `--` goes straight to the package manager:
 altpkg install app-misc/jq -- --autounmask=y
 ```
 
+## Settings
+
+The settings are in `/etc/altpkg/altpkg.conf`, a text file with a comment for each
+of them. An option on the command line always wins.
+
+| Setting | Values | Default | Effect |
+|---|---|---|---|
+| `packages` | `auto`, `binary`, `source` | `auto` | Gentoo: prefer binary packages or always compile; `auto` is as Portage is set up |
+| `root_command` | `auto`, `sudo`, `doas` | `auto` | Runs commands as root |
+| `clean_kernels` | `yes`, `no` | `no` | Gentoo: `clean` also deletes old kernels, `-K` keeps them once |
+| `keep_kernels` | 1 to 20 | 2 | Gentoo: how many of the newest kernels stay |
+| `cache_hours` | 0 to 720 | 24 | Gentoo: how long to keep the list of updates if nothing changes |
+| `aur` | `yes`, `no` | `yes` | Arch: use `yay` |
+
+`altpkg settings` lists them, and `altpkg settings set keep_kernels=3` changes one.
+The settings of altpkg-gui are in `/etc/altpkg/gui/gui.conf` and start with `gui.`
+here. A wrong line gives a warning, and the default is used.
+
 ## Gentoo
 
 ### Binary packages
@@ -162,7 +180,8 @@ it. Then it prints how much each part freed:
 - leftover build files in `/var/tmp/portage`, also those of failed builds
 - sources and binary packages that no installed package needs. Binary packages
   you built yourself cannot be downloaded again.
-- with `-k`, `--kernels`: old kernels. The newest two and the running one stay.
+- with `-k`, `--kernels`: old kernels. The newest two and the running one stay,
+  see [Settings](#settings).
 
 It refuses to run while `emerge` is running; `clean -p` always works. Unneeded
 packages are a separate step: `altpkg purge`.
@@ -234,6 +253,9 @@ only root can see:
   {"file": "/etc/foo.conf", "update": "/etc/._cfg0000_foo.conf"}
 ]
 ```
+
+`altpkg settings --json` prints the settings with their `value`, `default` and
+either `choices` or `min` and `max`.
 
 `altpkg distro` prints `gentoo`, `debian` or `arch`.
 

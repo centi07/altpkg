@@ -44,4 +44,5 @@ Description: universal package manager wrapper
  One set of commands to install, remove, search and query packages
  on Debian/Ubuntu, Arch Linux and Gentoo.
 CONTROL
+echo /etc/altpkg/altpkg.conf > "$root/DEBIAN/conffiles"
 dpkg-deb --root-owner-group -Zxz --build "$root" "$out/altpkg_${version}_$arch.deb"

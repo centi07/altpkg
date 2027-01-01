@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>altpkg</vendor>
+  <vendor_url>https://github.com/centi07/altpkg</vendor_url>
+  <!-- Only for "pkexec altpkg settings ...", which writes to /etc/altpkg -->
+  <action id="io.github.centi07.altpkg.settings">
+    <description>Change the settings of altpkg</description>
+    <description xml:lang="pl">Zmiana ustawień altpkg</description>
+    <message>Authentication is required to save the settings of altpkg</message>
+    <message xml:lang="pl">Zapisanie ustawień altpkg wymaga uwierzytelnienia</message>
+    <icon_name>preferences-system</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">@BINDIR@/altpkg</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">settings</annotate>
+  </action>
+</policyconfig>

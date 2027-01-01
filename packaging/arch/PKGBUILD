@@ -11,6 +11,7 @@ optdepends=('sudo: run commands that need root'
             'opendoas: alternative to sudo'
             'pacman-contrib: depends command'
             'yay: AUR support')
+backup=('etc/altpkg/altpkg.conf')
 options=('!debug')
 source=("$url/releases/download/v$pkgver/$pkgname-$pkgver.tar.gz")
 sha256sums=('@SHA256@')
