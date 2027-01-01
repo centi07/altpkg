@@ -21,7 +21,7 @@ altpkg upgrade -p                      # preview a full system upgrade
 
 ## Installation
 
-Packages for 64-bit x86 are on the
+Packages for Debian, Ubuntu and Arch on 64-bit x86 are on the
 [releases page](https://github.com/centi07/altpkg/releases/latest). Download the
 one for your distribution and run the command in the same directory.
 
@@ -37,16 +37,23 @@ sudo apt install ./altpkg_*_amd64.deb
 sudo pacman -U altpkg-*-x86_64.pkg.tar.zst
 ```
 
-**Gentoo** (a small overlay with an ebuild, also for arm64)
+**Gentoo** (from the overlay [gentoo-centi07](https://github.com/centi07/gentoo-centi07), also for arm64)
 
 ```sh
-sudo tar xf altpkg-*-gentoo-overlay.tar.gz -C /var/db/repos
-printf '[altpkg]\nlocation = /var/db/repos/altpkg\n' | sudo tee /etc/portage/repos.conf/altpkg.conf
+sudo emerge --ask --noreplace app-eselect/eselect-repository dev-vcs/git
+sudo eselect repository add gentoo-centi07 git https://github.com/centi07/gentoo-centi07.git
+sudo emaint sync -r gentoo-centi07
 sudo emerge --ask app-portage/altpkg
 ```
 
-To update, download the new package and repeat the command. On Gentoo, unpack
-the new overlay and run `emerge` again.
+This installs the stable version. For the newest one, accept the testing branch first:
+
+```sh
+echo 'app-portage/altpkg ~amd64' | sudo tee -a /etc/portage/package.accept_keywords/altpkg
+```
+
+On Gentoo, new versions come with `altpkg update` and `altpkg upgrade`, like for any other
+package. On the others, download the new package and repeat the command.
 
 ### From source
 
